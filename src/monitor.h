@@ -18,7 +18,11 @@
 #ifndef HAVE_PMMPTHREAD_MONITOR_H
 #define HAVE_PMMPTHREAD_MONITOR_H
 
-typedef unsigned long pmmpthread_monitor_state_t;
+#ifdef HAVE_VALGRIND
+#	include <valgrind/drd.h>
+#endif
+
+typedef uint32_t pmmpthread_monitor_state_t;
 
 typedef struct _pmmpthread_monitor_t {
 	pmmpthread_monitor_state_t state;
@@ -46,6 +50,11 @@ typedef struct _pmmpthread_monitor_held_t {
 } pmmpthread_monitor_held_t;
 
 extern TSRM_TLS pmmpthread_monitor_held_t pmmpthread_monitor_held TSRM_TLS_MODEL_ATTR;
+
+void pmmpthread_monitor_startup(void);
+void pmmpthread_monitor_shutdown(void);
+int pmmpthread_cond_init(pthread_cond_t *cond);
+int pmmpthread_deadline(struct timespec *spec, zend_long timeout_us);
 
 zend_result pmmpthread_monitor_init(pmmpthread_monitor_t* m);
 void pmmpthread_monitor_destroy(pmmpthread_monitor_t* m);
@@ -89,7 +98,33 @@ static zend_always_inline int pmmpthread_monitor_notify_one(pmmpthread_monitor_t
 	return pthread_cond_signal(&m->cond);
 }
 
-pmmpthread_monitor_state_t pmmpthread_monitor_check(pmmpthread_monitor_t *m, pmmpthread_monitor_state_t state);
+static zend_always_inline pmmpthread_monitor_state_t pmmpthread_monitor_state_load(pmmpthread_monitor_t *m) {
+#ifdef _MSC_VER
+	return (pmmpthread_monitor_state_t) _InterlockedOr((volatile long*) &m->state, 0);
+#else
+	pmmpthread_monitor_state_t s = __atomic_load_n(&m->state, __ATOMIC_ACQUIRE);
+#	ifdef HAVE_VALGRIND
+	ANNOTATE_HAPPENS_AFTER(&m->state);
+#	endif
+	return s;
+#endif
+}
+
+static zend_always_inline void pmmpthread_monitor_state_store(pmmpthread_monitor_t *m, pmmpthread_monitor_state_t state) {
+#ifdef _MSC_VER
+	_InterlockedExchange((volatile long*) &m->state, (long) state);
+#else
+#	ifdef HAVE_VALGRIND
+	ANNOTATE_HAPPENS_BEFORE(&m->state);
+#	endif
+	__atomic_store_n(&m->state, state, __ATOMIC_RELEASE);
+#endif
+}
+
+static zend_always_inline pmmpthread_monitor_state_t pmmpthread_monitor_check(pmmpthread_monitor_t *m, pmmpthread_monitor_state_t state) {
+	return pmmpthread_monitor_state_load(m) & state;
+}
+
 int pmmpthread_monitor_wait(pmmpthread_monitor_t *m, zend_long timeout);
 void pmmpthread_monitor_wait_until(pmmpthread_monitor_t *m, pmmpthread_monitor_state_t state);
 void pmmpthread_monitor_add(pmmpthread_monitor_t *m, pmmpthread_monitor_state_t state);

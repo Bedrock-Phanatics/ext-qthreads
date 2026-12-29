@@ -136,7 +136,6 @@ static void* pmmpthread_routine(pmmpthread_routine_arg_t* routine) {
 						pmmpthread_monitor_add(&ts_obj->monitor, PMMPTHREAD_MONITOR_ERROR);
 					}
 					pmmpthread_worker_add_garbage(thread->worker_data, &done_tasks_cache, &connection);
-					zval_ptr_dtor(&connection);
 
 					if (task_result == FAILURE) {
 						//we may have run out of memory or some error that left the interpreter in an unusable state

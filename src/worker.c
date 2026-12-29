@@ -21,6 +21,7 @@
 #endif
 
 #include <src/pmmpthread.h>
+#include <src/globals.h>
 #include "worker.h"
 #include "queue.h"
 
@@ -114,13 +115,10 @@ static void pmmpthread_worker_submitted(pmmpthread_worker_data_t *worker_data, z
 	PMMPTHREAD_ZG(submit_gap) = PMMPTHREAD_ZG(submit_gap) - PMMPTHREAD_ZG(submit_gap) / 8 + gap / 8;
 	worker_data->spin_pays = 2 * PMMPTHREAD_ZG(wake_cost) > PMMPTHREAD_ZG(submit_gap);
 
-	if (notify) {
-		zend_bool waking = worker_data->sleeping;
+	if (notify && worker_data->sleeping) {
 		pmmpthread_monitor_notify(worker_data->monitor);
-		if (waking) {
-			uint64_t cost = pmmpthread_hrtime() - now;
-			PMMPTHREAD_ZG(wake_cost) = PMMPTHREAD_ZG(wake_cost) == 0 ? cost : PMMPTHREAD_ZG(wake_cost) - PMMPTHREAD_ZG(wake_cost) / 8 + cost / 8;
-		}
+		uint64_t cost = pmmpthread_hrtime() - now;
+		PMMPTHREAD_ZG(wake_cost) = PMMPTHREAD_ZG(wake_cost) == 0 ? cost : PMMPTHREAD_ZG(wake_cost) - PMMPTHREAD_ZG(wake_cost) / 8 + cost / 8;
 	}
 }
 
@@ -138,7 +136,7 @@ zend_long pmmpthread_worker_add_task(pmmpthread_worker_data_t *worker_data, zval
 		PMMPTHREAD_HINT_STORE(&worker_data->pending, 1);
 		if (pmmpthread_worker_spin_max_ns > 0) {
 			pmmpthread_worker_submitted(worker_data, size == 0);
-		} else if (!size) {
+		} else if (!size && worker_data->sleeping) {
 			pmmpthread_monitor_notify(worker_data->monitor);
 		}
 		size = worker_data->queue.size;
@@ -156,7 +154,7 @@ void pmmpthread_worker_add_garbage(pmmpthread_worker_data_t *worker_data, pmmpth
 		worker_data->running = NULL;
 		pmmpthread_monitor_notify(worker_data->monitor); //in case the main thread is waiting for a task
 		pmmpthread_monitor_unlock(worker_data->monitor);
-		pmmpthread_queue_push_new(done_tasks_cache, work_zval);
+		pmmpthread_queue_push_move(done_tasks_cache, work_zval);
 	} else {
 		ZEND_ASSERT(0);
 	}
@@ -185,8 +183,9 @@ zend_long pmmpthread_worker_collect_tasks(pmmpthread_worker_data_t *worker_data,
 	if (!pmmpthread_monitor_lock(worker_data->monitor)) {
 		return 0;
 	}
-	if (worker_data->in_collect) {
-		//called from a collector; collecting here too would mess up the order the worker frees its connections in
+	if (worker_data->in_collect || worker_data->gc.head == NULL) {
+		//either called from a collector (collecting here too would mess up the order the worker frees its connections in)
+		//or nothing finished yet
 		size = (worker_data->queue.size + worker_data->gc.size + done->size) + (worker_data->running != NULL ? 1 : 0);
 		pmmpthread_monitor_unlock(worker_data->monitor);
 		return size;
@@ -197,10 +196,20 @@ zend_long pmmpthread_worker_collect_tasks(pmmpthread_worker_data_t *worker_data,
 	worker_data->in_collect = 1;
 	pmmpthread_monitor_unlock(worker_data->monitor);
 
+	zend_bool is_default_collector = (collect == pmmpthread_worker_collect_function && call != NULL && call->fcc.function_handler == PMMPTHREAD_G(worker_default_collector));
+
 	while (done->head) {
-		pmmpthread_store_full_sync_local_properties(Z_OBJ(done->head->value));
-		if (!collect(call, &done->head->value)) {
-			break;
+		if (is_default_collector) {
+			//if this queue holds the only reference on the creator thread, the task is about to be freed immediately
+			//while the worker still keeps its connection alive in done_tasks_cache
+			if (GC_REFCOUNT(Z_OBJ(done->head->value)) > 1) {
+				pmmpthread_store_full_sync_local_properties(Z_OBJ(done->head->value));
+			}
+		} else {
+			pmmpthread_store_full_sync_local_properties(Z_OBJ(done->head->value));
+			if (!collect(call, &done->head->value)) {
+				break;
+			}
 		}
 		pmmpthread_queue_shift(done, NULL, PMMPTHREAD_STACK_FREE);
 		tasks_collected++;
@@ -222,7 +231,8 @@ zend_long pmmpthread_worker_collect_tasks(pmmpthread_worker_data_t *worker_data,
 		worker_data->in_collect = 0;
 		if (tasks_collected > 0) {
 			worker_data->tasks_collected += tasks_collected;
-			pmmpthread_monitor_add(worker_data->monitor, PMMPTHREAD_MONITOR_COLLECT_GARBAGE);
+			pmmpthread_monitor_state_store(worker_data->monitor, worker_data->monitor->state | PMMPTHREAD_MONITOR_COLLECT_GARBAGE);
+			pmmpthread_monitor_notify(worker_data->monitor);
 		}
 
 		size = (worker_data->queue.size + worker_data->gc.size) + (worker_data->running != NULL ? 1 : 0);
@@ -306,7 +316,7 @@ pmmpthread_monitor_state_t pmmpthread_worker_next_task(pmmpthread_worker_data_t 
 				zend_long collected = worker_data->tasks_collected;
 
 				worker_data->tasks_collected = 0;
-				monitor->state &= ~PMMPTHREAD_MONITOR_COLLECT_GARBAGE;
+				pmmpthread_monitor_state_store(monitor, monitor->state & ~PMMPTHREAD_MONITOR_COLLECT_GARBAGE);
 				pmmpthread_monitor_notify(monitor);
 				//releasing a task takes its monitor, which its users may hold while calling into this worker
 				pmmpthread_monitor_unlock(monitor);

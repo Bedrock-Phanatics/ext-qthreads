@@ -96,8 +96,9 @@ static int pmmpthread_copy_zval_ex(const pmmpthread_ident_t* owner, zval* dest, 
 
 	case IS_OBJECT:
 		if (instanceof_function(Z_OBJCE_P(source), pmmpthread_ce_thread_safe)) {
-			pmmpthread_object_connect(PMMPTHREAD_FETCH_FROM(Z_OBJ_P(source)), dest);
-			result = SUCCESS;
+			if (pmmpthread_object_connect(PMMPTHREAD_FETCH_FROM(Z_OBJ_P(source)), dest)) {
+				result = SUCCESS;
+			}
 		}
 		else if (instanceof_function(Z_OBJCE_P(source), zend_ce_closure)) {
 			//no exceptions here - we're probably in a class copy context
@@ -106,6 +107,7 @@ static int pmmpthread_copy_zval_ex(const pmmpthread_ident_t* owner, zval* dest, 
 		else if ((Z_OBJCE_P(source)->ce_flags & ZEND_ACC_ENUM) != 0) {
 			result = pmmpthread_resolve_enum_reference(
 				pmmpthread_prepare_single_class(owner, Z_OBJCE_P(source)),
+				Z_OBJCE_P(source)->name,
 				Z_STR_P(zend_enum_fetch_case_name(Z_OBJ_P(source))),
 				dest
 			);
@@ -323,6 +325,10 @@ static HashTable* pmmpthread_copy_statics(const pmmpthread_ident_t* owner, HashT
 			NULL, ZVAL_PTR_DTOR, 0);
 
 		while (b != end) {
+			if (b->key == NULL) {
+				b++;
+				continue;
+			}
 			zend_string* name = pmmpthread_copy_string(b->key);
 			zval* next = &b->val;
 			zval copy;
@@ -820,11 +826,15 @@ zend_result pmmpthread_copy_closure(const pmmpthread_ident_t* owner, zend_closur
 			}
 		}
 
+		zend_class_entry* scope = pmmpthread_prepare_single_class(owner, closure_obj->func.common.scope);
+		zend_class_entry* called_scope = closure_obj->called_scope == closure_obj->func.common.scope
+			? scope
+			: pmmpthread_prepare_single_class(owner, closure_obj->called_scope);
 		zend_create_fake_closure(
 			pzval,
 			func_def,
-			pmmpthread_prepare_single_class(owner, closure_obj->func.common.scope),
-			pmmpthread_prepare_single_class(owner, closure_obj->called_scope),
+			scope,
+			called_scope,
 			&this_zv
 		);
 	} else {
@@ -847,11 +857,15 @@ zend_result pmmpthread_copy_closure(const pmmpthread_ident_t* owner, zend_closur
 		//before 8.5 the closure's static_variables are its bound variables, so they mustn't go into the definition
 		func_def = pmmpthread_copy_function_ex(owner, &closure_obj->func, PHP_VERSION_ID >= 80500);
 
+		zend_class_entry* scope = pmmpthread_prepare_single_class(owner, closure_obj->func.common.scope);
+		zend_class_entry* called_scope = closure_obj->called_scope == closure_obj->func.common.scope
+			? scope
+			: pmmpthread_prepare_single_class(owner, closure_obj->called_scope);
 		zend_create_closure(
 			pzval,
 			func_def,
-			pmmpthread_prepare_single_class(owner, closure_obj->func.common.scope),
-			pmmpthread_prepare_single_class(owner, closure_obj->called_scope),
+			scope,
+			called_scope,
 			&this_zv
 		);
 		if (static_variables != NULL) {
@@ -880,7 +894,7 @@ zend_result pmmpthread_copy_closure(const pmmpthread_ident_t* owner, zend_closur
 } /* }}} */
 
 /* {{{ TODO: not sure this really belongs in this unit */
-zend_result pmmpthread_resolve_enum_reference(zend_class_entry* enum_ce, zend_string* case_name, zval* pzval) {
+zend_result pmmpthread_resolve_enum_reference(zend_class_entry* enum_ce, zend_string* class_name, zend_string* case_name, zval* pzval) {
 	zend_result result = FAILURE;
 
 	if (enum_ce && enum_ce->ce_flags & ZEND_ACC_ENUM && zend_hash_exists(CE_CONSTANTS_TABLE(enum_ce), case_name)) {
@@ -895,7 +909,7 @@ zend_result pmmpthread_resolve_enum_reference(zend_class_entry* enum_ce, zend_st
 		zend_throw_error(
 			NULL,
 			"pmmpthread failed to restore enum case %s::%s because either it or the class does not exist",
-			ZSTR_VAL(enum_ce->name),
+			enum_ce ? ZSTR_VAL(enum_ce->name) : (class_name ? ZSTR_VAL(class_name) : "<unknown>"),
 			ZSTR_VAL(case_name)
 		);
 	}

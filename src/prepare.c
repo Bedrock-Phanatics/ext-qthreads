@@ -296,7 +296,10 @@ static void prepare_class_property_table(const pmmpthread_ident_t* source, zend_
 		zend_class_mutable_data* evaluated = pmmpthread_evaluated_class_data(source, candidate);
 		zval* defaults = evaluated && evaluated->default_properties_table ? evaluated->default_properties_table : candidate->default_properties_table;
 
-		if(prepared->default_properties_table != NULL) {
+		if (prepared->default_properties_table != NULL) {
+			for (i = 0; i < prepared->default_properties_count; i++) {
+				zval_ptr_dtor(&prepared->default_properties_table[i]);
+			}
 			efree(prepared->default_properties_table);
 		}
 		prepared->default_properties_table = emalloc(
@@ -1014,35 +1017,34 @@ static zend_class_entry* pmmpthread_create_entry(const pmmpthread_ident_t* sourc
 		return zend_lookup_class(candidate->name);
 	}
 
-	lookup = zend_string_tolower(candidate->name);
+	prepared = zend_hash_str_find_ptr_lc(EG(class_table), ZSTR_VAL(candidate->name), ZSTR_LEN(candidate->name));
+	if (prepared) {
+		if (
+			(prepared->ce_flags & (ZEND_ACC_ANON_CLASS|ZEND_ACC_LINKED)) == ZEND_ACC_ANON_CLASS &&
+			(candidate->ce_flags & (ZEND_ACC_ANON_CLASS|ZEND_ACC_LINKED)) == (ZEND_ACC_ANON_CLASS|ZEND_ACC_LINKED)
+		) {
+			//anonymous class that was unbound at initial copy, now bound on another thread (worker task stack?)
 
-	prepared = zend_hash_find_ptr(EG(class_table), lookup);
-	if(
-		prepared &&
-		(prepared->ce_flags & (ZEND_ACC_ANON_CLASS|ZEND_ACC_LINKED)) == ZEND_ACC_ANON_CLASS &&
-		(candidate->ce_flags & (ZEND_ACC_ANON_CLASS|ZEND_ACC_LINKED)) == (ZEND_ACC_ANON_CLASS|ZEND_ACC_LINKED)
-	){
-		//anonymous class that was unbound at initial copy, now bound on another thread (worker task stack?)
-
-		if (prepared->ce_flags & ZEND_ACC_IMMUTABLE) {
-			//we can't modify an immutable class; fallthru to full copy
-			prepared = NULL;
-		} else {
-			pmmpthread_complete_entry(source, candidate, prepared);
-			//linking added methods (e.g. from traits) which still point at the original class
-			zend_hash_apply_with_arguments(&prepared->function_table, pmmpthread_prepared_entry_function_prepare, 3, source, prepared, candidate);
-			if (do_late_bindings) {
-				//linking might cause new statics and constants to become visible
-				pmmpthread_prepared_entry_late_bindings(source, candidate, prepared);
+			if (prepared->ce_flags & ZEND_ACC_IMMUTABLE) {
+				//we can't modify an immutable class; fallthru to full copy
+				prepared = NULL;
+			} else {
+				pmmpthread_complete_entry(source, candidate, prepared);
+				//linking added methods (e.g. from traits) which still point at the original class
+				zend_hash_apply_with_arguments(&prepared->function_table, pmmpthread_prepared_entry_function_prepare, 3, source, prepared, candidate);
+				if (do_late_bindings) {
+					//linking might cause new statics and constants to become visible
+					pmmpthread_prepared_entry_late_bindings(source, candidate, prepared);
+				}
+				prepare_class_dependencies(source, prepared);
+				return prepared;
 			}
-			prepare_class_dependencies(source, prepared);
+		} else {
+			return prepared;
 		}
 	}
 
-	if (prepared) {
-		zend_string_release(lookup);
-		return prepared;
-	}
+	lookup = zend_string_tolower(candidate->name);
 
 	//this has to be synchronized every time we copy a new class after initial thread bootup, in case new immutable classes want to refer to new offsets in it
 	zend_map_ptr_extend(pmmpthread_exports_map_ptr_last(source));

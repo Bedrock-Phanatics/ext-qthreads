@@ -199,10 +199,8 @@ zval* pmmpthread_read_property(PMMPTHREAD_READ_PROPERTY_PASSTHRU_D) {
 				rv = &EG(uninitialized_zval);
 			}
 		} else {
-			//defined property, use mangled name
-			ZVAL_STR(&zmember, info->name);
-
-			if (pmmpthread_store_read(object, &zmember, type, rv) == FAILURE) {
+			//defined property, use mangled name (never numeric)
+			if (pmmpthread_store_read_prop(object, info->name, type, rv) == FAILURE) {
 				if (type != BP_VAR_IS && !EG(exception)) {
 					zend_throw_error(NULL, "Typed property %s::$%s must not be accessed before initialization",
 						ZSTR_VAL(info->ce->name),
@@ -262,13 +260,11 @@ zval* pmmpthread_write_property(PMMPTHREAD_WRITE_PROPERTY_PASSTHRU_D) {
 			return &EG(error_zval);
 		}
 
-		//zend_verify_property_type() might modify the value
-		//value is not copied before we receive it, so it might be
-		//from opcache protected memory which we can't modify
-		ZVAL_COPY(&coerced_value, value);
+		zval *write_val = value;
+		zend_string *defined_name = NULL;
 
 		if (info != NULL && (info->flags & ZEND_ACC_STATIC) == 0) {
-			ZVAL_STR(&zmember, info->name); //use mangled name to avoid private member shadowing issues
+			defined_name = info->name; //use mangled name to avoid private member shadowing issues
 
 			if (info->hooks != NULL) {
 				zend_function* set = info->hooks[ZEND_PROPERTY_HOOK_SET];
@@ -301,30 +297,43 @@ zval* pmmpthread_write_property(PMMPTHREAD_WRITE_PROPERTY_PASSTHRU_D) {
 					}
 				}
 			}
-			if (write_store) { //if hooked, the setter will do the type verification, so we can skip this
+			if (write_store && ZEND_TYPE_IS_SET(info->type)) { //if hooked, the setter will do the type verification, so we can skip this
 				zend_execute_data* execute_data = EG(current_execute_data);
 				bool strict = execute_data
 					&& execute_data->func
-					&& ZEND_CALL_USES_STRICT_TYPES(EG(current_execute_data));
+					&& ZEND_CALL_USES_STRICT_TYPES(execute_data);
 
-				if (ZEND_TYPE_IS_SET(info->type) && !zend_verify_property_type(info, &coerced_value, strict)) {
+				//zend_verify_property_type() may modify the value in weak mode (or widen int->float in strict mode);
+				//value may live in opcache protected memory so copy when coercion is possible
+				if (!strict || Z_TYPE_P(value) == IS_LONG) {
+					ZVAL_COPY(&coerced_value, value);
+					write_val = &coerced_value;
+				}
+				if (!zend_verify_property_type(info, write_val, strict)) {
 					write_store = false;
 				}
 			}
 		}
 
-		if (write_store && pmmpthread_store_write(object, &zmember, &coerced_value, PMMPTHREAD_STORE_NO_COERCE_ARRAY) == FAILURE && !EG(exception)) {
-			zend_throw_error(
-				pmmpthread_ce_nts_value_error,
-				"Cannot assign non-thread-safe value of type %s to thread-safe class property %s::$%s",
-				zend_zval_type_name(value),
-				ZSTR_VAL(object->ce->name),
-				ZSTR_VAL(member)
-			);
+		if (write_store) {
+			int wr = defined_name != NULL
+				? pmmpthread_store_write_prop(object, defined_name, write_val)
+				: pmmpthread_store_write(object, &zmember, write_val, PMMPTHREAD_STORE_NO_COERCE_ARRAY);
+			if (wr == FAILURE && !EG(exception)) {
+				zend_throw_error(
+					pmmpthread_ce_nts_value_error,
+					"Cannot assign non-thread-safe value of type %s to thread-safe class property %s::$%s",
+					zend_zval_type_name(value),
+					ZSTR_VAL(object->ce->name),
+					ZSTR_VAL(member)
+				);
+			}
 		}
 	}
 
-	zval_ptr_dtor(&coerced_value);
+	if (!Z_ISUNDEF(coerced_value)) {
+		zval_ptr_dtor(&coerced_value);
+	}
 
 	//technically, this should return the coercedValue, but PHP doesn't give us a way to do that
 	//and we can't return a ptr to a stack variable
@@ -382,9 +391,10 @@ int pmmpthread_has_property(PMMPTHREAD_HAS_PROPERTY_PASSTHRU_D) {
 	} else {
 		zend_property_info* info = zend_get_property_info(object->ce, member, 1);
 		bool read_store = true;
+		zend_string *defined_name = NULL;
 		if (info != ZEND_WRONG_PROPERTY_INFO) {
 			if (info != NULL && (info->flags & ZEND_ACC_STATIC) == 0) {
-				ZVAL_STR(&zmember, info->name);
+				defined_name = info->name;
 				if (info->hooks != NULL) {
 					zend_function* get = info->hooks[ZEND_PROPERTY_HOOK_GET];
 
@@ -420,7 +430,9 @@ int pmmpthread_has_property(PMMPTHREAD_HAS_PROPERTY_PASSTHRU_D) {
 			}
 
 			if (read_store) {
-				isset = pmmpthread_store_isset(object, &zmember, has_set_exists);
+				isset = defined_name != NULL
+					? pmmpthread_store_isset_prop(object, defined_name, has_set_exists)
+					: pmmpthread_store_isset(object, &zmember, has_set_exists);
 			}
 		} else isset = 0;
 	}
@@ -459,14 +471,15 @@ void pmmpthread_unset_property(PMMPTHREAD_UNSET_PROPERTY_PASSTHRU_D) {
 		zend_property_info* info = zend_get_property_info(object->ce, member, 0);
 		if (info != ZEND_WRONG_PROPERTY_INFO) {
 			if (info != NULL && (info->flags & ZEND_ACC_STATIC) == 0) {
-				ZVAL_STR(&zmember, info->name); //defined property, use mangled name
 				if (info->hooks != NULL) {
 					zend_throw_error(NULL, "Cannot unset hooked property %s::$%s",
 						ZSTR_VAL(object->ce->name), ZSTR_VAL(member));
 					return;
 				}
+				pmmpthread_store_delete_prop(object, info->name);
+			} else {
+				pmmpthread_store_delete(object, &zmember);
 			}
-			pmmpthread_store_delete(object, &zmember);
 		}
 	}
 }

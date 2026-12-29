@@ -29,7 +29,7 @@ extern zend_module_entry pmmpthread_module_entry; /* }}} */
 static void pmmpthread_base_ctor(pmmpthread_zend_object_t* base, zend_class_entry *entry, unsigned int scope, const zend_object_handlers *handlers); /* }}} */
 
 /* {{{ */
-static void pmmpthread_ts_object_free(pmmpthread_zend_object_t* base); /* }}} */
+static void pmmpthread_ts_object_free(pmmpthread_object_t* ts_obj); /* }}} */
 
 
 /* {{{ object iterator structure */
@@ -202,7 +202,7 @@ zend_bool pmmpthread_object_connect(pmmpthread_zend_object_t* address, zval *obj
 	if (!pmmpthread_globals_lock()) {
 		return valid;
 	}
-	if (pmmpthread_globals_object_valid(address)) {
+	if (pmmpthread_globals_object_valid_nolock(address)) {
 		valid = 1;
 		pmmpthread_zend_object_t *original = address;
 
@@ -233,39 +233,58 @@ zend_bool pmmpthread_object_connect(pmmpthread_zend_object_t* address, zval *obj
 
 /* {{{ */
 static inline void pmmpthread_base_write_property_defaults(pmmpthread_zend_object_t* base) {
-	zend_property_info *info;
-	zval key;
-
 	zend_class_entry* ce = base->std.ce;
 
-	while (ce != NULL) {
-		ZEND_HASH_FOREACH_PTR(&ce->properties_info, info) {
-			zval* value;
-			int result;
+	if (ce->default_properties_count == 0) {
+		return;
+	}
 
+	if (ce->properties_info_table != NULL) {
+		for (int i = 0; i < ce->default_properties_count; i++) {
+			zend_property_info *info = ce->properties_info_table[i];
+			if (info == NULL || !PMMPTHREAD_OBJECT_PROPERTY(info)) {
+				continue;
+			}
+			zval *value = OBJ_PROP(&base->std, info->offset);
+			if (Z_ISUNDEF_P(value)) {
+				continue;
+			}
+			zend_string *interned_name = pmmpthread_globals_add_interned_string(info->name);
+			if (pmmpthread_store_write_default(&base->std, interned_name, value) == FAILURE) {
+				zend_throw_error(
+					NULL,
+					"Cannot use non-thread-safe default of type %s for thread-safe class property %s::$%s",
+					zend_zval_type_name(value),
+					ZSTR_VAL(info->ce->name),
+					ZSTR_VAL(interned_name)
+				);
+				break;
+			}
+			zval_ptr_dtor(value);
+			ZVAL_UNDEF(value);
+		}
+		return;
+	}
+
+	while (ce != NULL) {
+		zend_property_info *info;
+		ZEND_HASH_FOREACH_PTR(&ce->properties_info, info) {
 			if (!PMMPTHREAD_OBJECT_PROPERTY(info)) {
 				continue;
 			}
 
-			zend_string* interned_name = pmmpthread_globals_add_interned_string(info->name);
-			ZVAL_INTERNED_STR(&key, interned_name);
-
-			value = OBJ_PROP(&base->std, info->offset);
+			zval *value = OBJ_PROP(&base->std, info->offset);
 			if (!Z_ISUNDEF_P(value)) {
-				result = pmmpthread_store_write(
-					&base->std, &key,
-					value,
-					PMMPTHREAD_STORE_NO_COERCE_ARRAY
-				);
-				if (result == FAILURE) {
+				zend_string *interned_name = pmmpthread_globals_add_interned_string(info->name);
+				if (pmmpthread_store_write_default(&base->std, interned_name, value) == FAILURE) {
 					zend_throw_error(
 						NULL,
 						"Cannot use non-thread-safe default of type %s for thread-safe class property %s::$%s",
 						zend_zval_type_name(value),
 						ZSTR_VAL(ce->name),
-						ZSTR_VAL(Z_STR(key))
+						ZSTR_VAL(interned_name)
 					);
-					break;
+					return;
 				}
 				zval_ptr_dtor(value);
 				ZVAL_UNDEF(value);
@@ -293,53 +312,54 @@ static pmmpthread_object_t* pmmpthread_ts_object_ctor(unsigned int scope) {
 			free(ts_obj);
 			return NULL;
 		}
-		if (pthread_cond_init(&queue->cond, NULL) != 0) {
+		if (pmmpthread_cond_init(&queue->cond) != 0) {
 			pthread_mutex_destroy(&queue->mutex);
 			pmmpthread_monitor_destroy(&ts_obj->monitor);
 			free(ts_obj);
 			return NULL;
 		}
-		if (pthread_mutex_init(&queue->items, NULL) != 0) {
-			pthread_cond_destroy(&queue->cond);
-			pthread_mutex_destroy(&queue->mutex);
-			pmmpthread_monitor_destroy(&ts_obj->monitor);
-			free(ts_obj);
-			return NULL;
-		}
+	} else {
+		pmmpthread_store_init(&ts_obj->props);
 	}
 	ts_obj->scope = scope;
 	ts_obj->refcount = 1;
 	ts_obj->creator.ls = TSRMLS_CACHE;
 	ts_obj->creator.id = pmmpthread_self();
-	pmmpthread_store_init(&ts_obj->props);
 	return ts_obj;
 } /* }}} */
 
 /* {{{ */
 static void pmmpthread_base_ctor(pmmpthread_zend_object_t* base, zend_class_entry *entry, unsigned int scope, const zend_object_handlers *handlers) {
+	ZEND_STATIC_ASSERT(IS_UNDEF == 0, "IS_UNDEF must be 0");
+
 	base->owner.ls = TSRMLS_CACHE;
 	base->owner.id = pmmpthread_self();
 	base->worker_data = NULL;
+	base->has_local_owned_props = 0;
 
 	zend_object_std_init(&base->std, entry);
-	object_properties_init(&base->std, entry);
 	//set early so the object can still be freed if we bail out
 	base->std.handlers = handlers;
 
 	if (PMMPTHREAD_ZG(connecting_object) != NULL) {
-		//caller holds the globals lock
+		//caller holds the globals lock; ecalloc already zeroed properties_table to IS_UNDEF
 		_pmmpthread_connect_nolock(PMMPTHREAD_ZG(connecting_object), base);
+		//modcount only counts up from 0, so this forces the first sync without reading it outside the monitor
+		base->local_props_modcount = -1;
 	} else {
+		if (entry->default_properties_count > 0) {
+			object_properties_init(&base->std, entry);
+		}
 		base->ts_obj = pmmpthread_ts_object_ctor(scope);
 		if (base->ts_obj == NULL) {
 			zend_error_noreturn(E_ERROR, "Unable to initialize thread-safe object of class %s", ZSTR_VAL(entry->name));
 		}
-		pmmpthread_base_write_property_defaults(base);
+		if (entry->default_properties_count > 0) {
+			pmmpthread_base_write_property_defaults(base);
+		}
+		base->local_props_modcount = 0;
 	}
 	zend_hash_index_add_ptr(&PMMPTHREAD_ZG(resolve), PMMPTHREAD_PTR_KEY(base->ts_obj), base);
-
-	//modcount only counts up from 0, so this forces the first sync without reading it outside the monitor
-	base->local_props_modcount = -1;
 } /* }}} */
 
 /* {{{ */
@@ -379,21 +399,17 @@ void pmmpthread_join_running_threads(void) {
 } /* }}} */
 
 /* {{{ */
-static void pmmpthread_ts_object_free(pmmpthread_zend_object_t* base) {
-	pmmpthread_object_t *ts_obj = base->ts_obj;
-	if (pmmpthread_monitor_lock(&ts_obj->monitor)) {
-		pmmpthread_store_destroy(&ts_obj->props);
-		pmmpthread_monitor_unlock(&ts_obj->monitor);
-	}
-
-	pmmpthread_monitor_destroy(&ts_obj->monitor);
+static void pmmpthread_ts_object_free(pmmpthread_object_t *ts_obj) {
 	if (ts_obj->scope & PMMPTHREAD_SCOPE_QUEUE) {
+		pmmpthread_store_queue_destroy(ts_obj);
 		//nobody can be waiting, since waiters hold a ref
 		pthread_mutex_destroy(&((pmmpthread_queue_object_t*) ts_obj)->mutex);
 		pthread_cond_destroy(&((pmmpthread_queue_object_t*) ts_obj)->cond);
-		pthread_mutex_destroy(&((pmmpthread_queue_object_t*) ts_obj)->items);
+	} else {
+		pmmpthread_store_destroy(&ts_obj->props);
 	}
 
+	pmmpthread_monitor_destroy(&ts_obj->monitor);
 	free(ts_obj);
 } /* }}} */
 
@@ -416,7 +432,8 @@ void pmmpthread_base_free(zend_object *object) {
 		pmmpthread_worker_data_free(base->worker_data);
 	}
 
-	if (PMMPTHREAD_IS_QUEUE(base)) {
+	zend_bool is_queue = PMMPTHREAD_IS_QUEUE(base) != 0;
+	if (is_queue) {
 		//values we pushed may still be queued, so make them safe for consumers before dropping our refs
 		pmmpthread_store_persist_local_properties(object);
 		pmmpthread_store_queue_release(base->ts_obj);
@@ -433,17 +450,19 @@ void pmmpthread_base_free(zend_object *object) {
 		//globals are cleaned up properly for the real main thread
 		PMMPTHREAD_ZG(thread_shared_globals) = NULL;
 	}
+
+	pmmpthread_object_t *free_ts_obj = NULL;
 	if (pmmpthread_globals_lock()) {
-		if (base->ts_obj->refcount > 1) {
+		if (!is_queue && base->has_local_owned_props && base->ts_obj->refcount > 1) {
 			//can't take the monitor under the globals lock; our ref keeps ts_obj alive meanwhile
 			pmmpthread_globals_unlock();
 			pmmpthread_store_persist_local_properties(object);
 			pmmpthread_globals_lock();
 		}
 		if (--base->ts_obj->refcount == 0) {
-			pmmpthread_ts_object_free(base);
+			free_ts_obj = base->ts_obj;
 		}
-		pmmpthread_globals_object_delete(base);
+		pmmpthread_globals_object_delete_nolock(base);
 		if (PMMPTHREAD_G(thread_shared_globals) == base) {
 			//if this is the original shared globals object, clean up the ref
 			//opcache preload creates a fake request, so we need to ensure that
@@ -451,6 +470,10 @@ void pmmpthread_base_free(zend_object *object) {
 			PMMPTHREAD_G(thread_shared_globals) = NULL;
 		}
 		pmmpthread_globals_unlock();
+	}
+
+	if (free_ts_obj != NULL) {
+		pmmpthread_ts_object_free(free_ts_obj);
 	}
 
 	zend_object_std_dtor(object);

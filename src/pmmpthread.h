@@ -135,6 +135,7 @@ ZEND_BEGIN_MODULE_GLOBALS(pmmpthread)
 	HashTable filenames;
 	HashTable closure_base_op_arrays;
 	HashTable queue_keepalive;
+	HashTable perm_strings;
 	void*** blocked_creator;
 	pmmpthread_zend_object_t* connecting_object;
 	pmmpthread_zend_object_t* thread_shared_globals;

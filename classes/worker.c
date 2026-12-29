@@ -17,6 +17,7 @@
  */
 
 #include <src/pmmpthread.h>
+#include <src/globals.h>
 #include <src/prepare.h>
 
 #define Worker_method(name) PHP_METHOD(pmmp_thread_Worker, name)

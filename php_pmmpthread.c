@@ -226,9 +226,13 @@ PHP_MINIT_FUNCTION(pmmpthread)
 	pmmpthread_ext_sockets_hacks_init();
 #endif
 
+	pmmpthread_monitor_startup();
+
 	if (!pmmpthread_globals_init()) {
 		return FAILURE;
 	}
+	PMMPTHREAD_G(worker_default_collector) = zend_hash_find_ptr(&pmmpthread_ce_worker->function_table, PMMPTHREAD_G(strings).collector);
+	PMMPTHREAD_G(worker_default_stack) = zend_hash_str_find_ptr(&pmmpthread_ce_worker->function_table, "stack", sizeof("stack") - 1);
 	pmmpthread_prepare_startup();
 
 	TSRMLS_CACHE_UPDATE();
@@ -258,6 +262,7 @@ PHP_MSHUTDOWN_FUNCTION(pmmpthread)
 	if (pmmpthread_instance == TSRMLS_CACHE) {
 		pmmpthread_prepare_shutdown();
 		pmmpthread_globals_shutdown();
+		pmmpthread_monitor_shutdown();
 
 		if (memcmp(sapi_module.name, ZEND_STRL("cli")) == SUCCESS) {
 			sapi_module.deactivate = sapi_cli_deactivate;
@@ -270,6 +275,7 @@ PHP_MSHUTDOWN_FUNCTION(pmmpthread)
 ZEND_MODULE_POST_ZEND_DEACTIVATE_D(pmmpthread)
 {
 	zend_hash_destroy(&PMMPTHREAD_ZG(resolve));
+	zend_hash_destroy(&PMMPTHREAD_ZG(perm_strings));
 	pmmpthread_exports_destroy();
 
 	return SUCCESS;
@@ -316,6 +322,7 @@ PHP_RINIT_FUNCTION(pmmpthread) {
 	zend_hash_init(&PMMPTHREAD_ZG(filenames), 15, NULL, NULL, 0);
 	zend_hash_init(&PMMPTHREAD_ZG(closure_base_op_arrays), 15, NULL, ZEND_FUNCTION_DTOR, 0);
 	zend_hash_init(&PMMPTHREAD_ZG(queue_keepalive), 8, NULL, pmmpthread_store_queue_keepalive_dtor, 0);
+	zend_hash_init(&PMMPTHREAD_ZG(perm_strings), 32, NULL, NULL, 0);
 
 	PMMPTHREAD_ZG(options) = PMMPTHREAD_INHERIT_ALL;
 	PMMPTHREAD_ZG(connecting_object) = NULL;

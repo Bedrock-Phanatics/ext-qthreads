@@ -95,7 +95,7 @@ ThreadSafeArray_method(fromArray)
 	ZEND_PARSE_PARAMETERS_END();
 
 	object_init_ex(return_value, pmmpthread_ce_array);
-	pmmpthread_store_merge(Z_OBJ_P(return_value), input, 1, PMMPTHREAD_STORE_COERCE_ARRAY);
+	pmmpthread_store_from_array(Z_OBJ_P(return_value), input);
 } /* }}} */
 
 /* {{{ proto mixed ThreadSafeArray::offsetGet(mixed $offset)

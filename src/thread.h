@@ -42,15 +42,18 @@ typedef struct _pmmpthread_object_t {
 /* {{{ */
 typedef struct _pmmpthread_queue_object_t {
 	pmmpthread_object_t base;
-	//items are in base.props keyed by sequence number; they and head/tail are guarded by items, not base.monitor, so pop() can block inside synchronized()
-	pthread_mutex_t items;
-	zend_ulong head;
-	zend_ulong tail;
-	//only for waiting; never held with another lock or while running PHP code
+	//ring buffer of stored zvals; guarded by mutex, never held while running PHP code or connecting objects
 	pthread_mutex_t mutex;
 	pthread_cond_t cond;
+	zval *ring;
+	uint32_t ring_cap;
+	zend_ulong head;
+	zend_ulong tail;
+	zend_ulong prune_head;
 	zend_long available;
-	zend_long pushing;
+	uint32_t waiters;
+	uint32_t restoring;
+	uint32_t persist_waiters;
 	zend_bool closed;
 } pmmpthread_queue_object_t; /* }}} */
 
@@ -63,6 +66,7 @@ struct _pmmpthread_zend_object_t {
 	pmmpthread_ident_t owner;
 	zend_long local_props_modcount;
 	pmmpthread_worker_data_t *worker_data;
+	zend_bool has_local_owned_props;
 	zend_object std;
 }; /* }}} */
 

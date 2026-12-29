@@ -55,6 +55,12 @@ void pmmpthread_queue_push_new(pmmpthread_queue* queue, zval* value) {
 	pmmpthread_queue_push(queue, pmmpthread_queue_item_new(value));
 }
 
+void pmmpthread_queue_push_move(pmmpthread_queue* queue, zval* value) {
+	pmmpthread_queue_item_t* item = emalloc(sizeof(pmmpthread_queue_item_t));
+	ZVAL_COPY_VALUE(&item->value, value);
+	pmmpthread_queue_push(queue, item);
+}
+
 zend_long pmmpthread_queue_remove(pmmpthread_queue* queue, pmmpthread_queue_item_t* item, zval* value, int garbage) {
 	if (!item) {
 		value = NULL;

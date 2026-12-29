@@ -25,15 +25,15 @@
 #define PMMPTHREAD_WORKER_COLLECTOR_INIT(call, w) do { \
 	memset(&call, 0, sizeof(pmmpthread_call_t)); \
 	call.fci.size = sizeof(zend_fcall_info); \
-	ZVAL_STR(&call.fci.function_name, zend_string_init(ZEND_STRL("collector"), 0)); \
-	call.fcc.function_handler = (zend_function*) zend_hash_find_ptr(&(w)->ce->function_table, Z_STR(call.fci.function_name)); \
+	ZVAL_INTERNED_STR(&call.fci.function_name, PMMPTHREAD_G(strings).collector); \
+	call.fcc.function_handler = (zend_function*) zend_hash_find_ptr(&(w)->ce->function_table, PMMPTHREAD_G(strings).collector); \
 	call.fci.object = (w); \
 	call.fcc.calling_scope = (w)->ce; \
 	call.fcc.called_scope = (w)->ce; \
 	call.fcc.object = (w); \
 } while(0)
 
-#define PMMPTHREAD_WORKER_COLLECTOR_DTOR(call) zval_ptr_dtor(&call.fci.function_name)
+#define PMMPTHREAD_WORKER_COLLECTOR_DTOR(call) ((void) 0)
 
 typedef struct _pmmpthread_worker_data_t pmmpthread_worker_data_t;
 typedef zend_bool (*pmmpthread_worker_collect_function_t) (pmmpthread_call_t *call, zval *value);

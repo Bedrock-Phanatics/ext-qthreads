@@ -67,12 +67,19 @@ zend_string* pmmpthread_globals_add_interned_string(zend_string* string) {
 		return string;
 	}
 
-	zend_string* result = NULL;
-
 	zend_string_hash_val(string); //interned strings must always have their hash values known
-	if (pmmpthread_globals_lock()) {
-		result = pmmpthread_globals_find_interned_string(string);
-		if (result == NULL) {
+
+	zend_string* result = zend_hash_find_ptr(&PMMPTHREAD_ZG(perm_strings), string);
+	if (result != NULL) {
+		return result;
+	}
+
+	result = zend_interned_string_find_permanent(string);
+	if (result == NULL && pmmpthread_globals_lock()) {
+		zval *zv = zend_hash_find(&PMMPTHREAD_G(interned_strings), string);
+		if (zv != NULL) {
+			result = Z_STR_P(zv);
+		} else {
 			zval value;
 
 			result = zend_string_init(ZSTR_VAL(string), ZSTR_LEN(string), 1);
@@ -86,6 +93,10 @@ zend_string* pmmpthread_globals_add_interned_string(zend_string* string) {
 		}
 
 		pmmpthread_globals_unlock();
+	}
+
+	if (result != NULL) {
+		zend_hash_add_new_ptr(&PMMPTHREAD_ZG(perm_strings), result, result);
 	}
 
 	return result;
@@ -123,6 +134,7 @@ zend_bool pmmpthread_globals_init(){
 } while(0)
 
 		INIT_STRING(run, ZEND_STRL("run"));
+		INIT_STRING(collector, ZEND_STRL("collector"));
 		INIT_STRING(session.cache_limiter, ZEND_STRL("cache_limiter"));
 		INIT_STRING(session.use_cookies, ZEND_STRL("use_cookies"));
 #undef INIT_STRING
@@ -152,7 +164,12 @@ void pmmpthread_globals_unlock() {
 pmmpthread_zend_object_t* pmmpthread_globals_object_alloc(size_t length) {
 	pmmpthread_zend_object_t *bucket = (pmmpthread_zend_object_t*) ecalloc(1, length);
 
-	if (pmmpthread_globals_lock()) {
+	if (PMMPTHREAD_ZG(connecting_object) != NULL) {
+		//pmmpthread_object_connect() already holds the globals lock
+		zend_hash_index_update_ptr(
+			&PMMPTHREAD_G(objects),
+			PMMPTHREAD_PTR_KEY(bucket), bucket);
+	} else if (pmmpthread_globals_lock()) {
 		zend_hash_index_update_ptr(
 			&PMMPTHREAD_G(objects),
 			PMMPTHREAD_PTR_KEY(bucket), bucket);
@@ -163,6 +180,11 @@ pmmpthread_zend_object_t* pmmpthread_globals_object_alloc(size_t length) {
 } /* }}} */
 
 /* {{{ */
+zend_bool pmmpthread_globals_object_valid_nolock(pmmpthread_zend_object_t *address) {
+	return address != NULL && zend_hash_index_exists(&PMMPTHREAD_G(objects), PMMPTHREAD_PTR_KEY(address));
+} /* }}} */
+
+/* {{{ */
 zend_bool pmmpthread_globals_object_valid(pmmpthread_zend_object_t *address) {
 	zend_bool valid = 0;
 
@@ -170,13 +192,19 @@ zend_bool pmmpthread_globals_object_valid(pmmpthread_zend_object_t *address) {
 		return valid;
 
 	if (pmmpthread_globals_lock()) {
-		if (zend_hash_index_exists(&PMMPTHREAD_G(objects), PMMPTHREAD_PTR_KEY(address))) {
-			valid = 1;
-		}
+		valid = pmmpthread_globals_object_valid_nolock(address);
 		pmmpthread_globals_unlock();
 	}
 
 	return valid;
+} /* }}} */
+
+/* {{{ */
+zend_bool pmmpthread_globals_object_delete_nolock(pmmpthread_zend_object_t *address) {
+	if (!address) {
+		return 0;
+	}
+	return zend_hash_index_del(&PMMPTHREAD_G(objects), PMMPTHREAD_PTR_KEY(address)) == SUCCESS;
 } /* }}} */
 
 /* {{{ */
@@ -187,8 +215,7 @@ zend_bool pmmpthread_globals_object_delete(pmmpthread_zend_object_t *address) {
 		return deleted;
 
 	if (pmmpthread_globals_lock()) {
-		deleted = zend_hash_index_del(
-			&PMMPTHREAD_G(objects), PMMPTHREAD_PTR_KEY(address));
+		deleted = pmmpthread_globals_object_delete_nolock(address);
 		pmmpthread_globals_unlock();
 	}
 

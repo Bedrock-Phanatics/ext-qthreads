@@ -45,11 +45,8 @@ ThreadSafeQueue_method(push)
 /* {{{ proto mixed ThreadSafeQueue::pop([?int $timeout = null]) */
 ThreadSafeQueue_method(pop)
 {
-	pmmpthread_queue_object_t *queue = PMMPTHREAD_FETCH_QUEUE;
 	zend_long timeout = -1;
 	bool timeout_null = 1;
-	zend_bool reserved;
-	struct timespec deadline;
 
 	ZEND_PARSE_PARAMETERS_START_EX(ZEND_PARSE_PARAMS_THROW, 0, 1)
 		Z_PARAM_OPTIONAL
@@ -61,33 +58,9 @@ ThreadSafeQueue_method(pop)
 	} else if (timeout < 0) {
 		zend_argument_value_error(1, "must be greater than or equal to 0");
 		RETURN_THROWS();
-	} else if (timeout > 0) {
-		struct timeval now;
-		gettimeofday(&now, NULL);
-		zend_long usec = now.tv_usec + (timeout % 1000000);
-		deadline.tv_sec = now.tv_sec + (timeout / 1000000) + (usec / 1000000);
-		deadline.tv_nsec = (usec % 1000000) * 1000;
 	}
 
-	pthread_mutex_lock(&queue->mutex);
-	while (queue->available == 0 && !(queue->closed && queue->pushing == 0) && timeout != 0) {
-		if (timeout < 0) {
-			pthread_cond_wait(&queue->cond, &queue->mutex);
-		} else if (pthread_cond_timedwait(&queue->cond, &queue->mutex, &deadline) != 0) {
-			//not compared with ETIMEDOUT: pthreads4w and PHP's Windows headers may disagree on its value
-			break;
-		}
-	}
-	reserved = queue->available > 0;
-	if (reserved) {
-		queue->available--;
-	}
-	pthread_mutex_unlock(&queue->mutex);
-
-	if (!reserved) {
-		RETURN_NULL();
-	}
-	pmmpthread_store_queue_shift(Z_OBJ_P(getThis()), return_value);
+	pmmpthread_store_queue_pop(Z_OBJ_P(getThis()), timeout, return_value);
 } /* }}} */
 
 /* {{{ proto void ThreadSafeQueue::close() */
@@ -99,7 +72,9 @@ ThreadSafeQueue_method(close)
 
 	pthread_mutex_lock(&queue->mutex);
 	queue->closed = 1;
-	pthread_cond_broadcast(&queue->cond);
+	if (queue->waiters > 0) {
+		pthread_cond_broadcast(&queue->cond);
+	}
 	pthread_mutex_unlock(&queue->mutex);
 } /* }}} */
 
