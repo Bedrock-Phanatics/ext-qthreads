@@ -17,6 +17,7 @@
  */
 
 #include <src/pmmpthread.h>
+#include <src/globals.h>
 #include <src/prepare.h>
 
 #define Worker_method(name) PHP_METHOD(pmmp_thread_Worker, name)
@@ -82,6 +83,13 @@ Worker_method(getStacked)
 
 	zend_parse_parameters_none_throw();
 
+	if (!PMMPTHREAD_IN_CREATOR(thread)) {
+		zend_throw_exception_ex(spl_ce_RuntimeException,
+			0, "only the creator of this %s may call getStacked",
+			thread->std.ce->name->val);
+		return;
+	}
+
 	RETURN_LONG(pmmpthread_worker_task_queue_size(thread->worker_data));
 }
 
@@ -107,15 +115,15 @@ Worker_method(collect)
 		Z_PARAM_FUNC(call.fci, call.fcc)
 	ZEND_PARSE_PARAMETERS_END();
 
-	if (!ZEND_NUM_ARGS()) {
-		PMMPTHREAD_WORKER_COLLECTOR_INIT(call, Z_OBJ_P(getThis()));
-	}
-
 	if (!PMMPTHREAD_IN_CREATOR(thread)) {
 		zend_throw_exception_ex(spl_ce_RuntimeException, 0,
 			"only the creator of this %s may call collect",
 			thread->std.ce->name->val);
 		return;
+	}
+
+	if (!ZEND_NUM_ARGS()) {
+		PMMPTHREAD_WORKER_COLLECTOR_INIT(call, Z_OBJ_P(getThis()));
 	}
 
 	RETVAL_LONG(pmmpthread_worker_collect_tasks(thread->worker_data, &call, pmmpthread_worker_collect_function));

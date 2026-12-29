@@ -70,6 +70,8 @@ ThreadSafe_method(synchronized)
 	int argc = 0;
 	zval *argv = NULL;
 	pmmpthread_object_t* threaded= PMMPTHREAD_FETCH_TS;
+	uint32_t held = pmmpthread_monitor_held.depth;
+	zend_bool bailed = 0;
 
 	ZEND_PARSE_PARAMETERS_START_EX(ZEND_PARSE_PARAMS_THROW, 1, -1)
 		Z_PARAM_FUNC(call.fci, call.fcc)
@@ -77,25 +79,32 @@ ThreadSafe_method(synchronized)
 		Z_PARAM_VARIADIC('+', argv, argc)
 	ZEND_PARSE_PARAMETERS_END();
 
-	zend_fcall_info_argp(&call.fci, argc, argv);
+	if (argc > 0) {
+		zend_fcall_info_argp(&call.fci, argc, argv);
+	}
 
 	call.fci.retval = return_value;
 
 	if (pmmpthread_monitor_lock(&threaded->monitor)) {
-		/* synchronize property tables */
 		pmmpthread_store_sync_local_properties(Z_OBJ_P(getThis()));
 
 		zend_try {
-			/* call the closure */
 			zend_call_function(&call.fci, &call.fcc);
 		} zend_catch {
-			ZVAL_UNDEF(return_value);
+			bailed = 1;
 		} zend_end_try ();
 
+		if (bailed) {
+			//also drops whatever the closure still had locked
+			pmmpthread_monitor_unwind(held);
+			zend_bailout();
+		}
 		pmmpthread_monitor_unlock(&threaded->monitor);
 	}
 
-	zend_fcall_info_args_clear(&call.fci, 1);
+	if (argc > 0) {
+		zend_fcall_info_args_clear(&call.fci, 1);
+	}
 } /* }}} */
 
 /* {{{ proto Iterator ThreadSafe::getIterator() */

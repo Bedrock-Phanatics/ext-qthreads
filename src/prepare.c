@@ -210,17 +210,17 @@ static zend_property_info* copy_property_info(
 	zend_class_entry *prepared,
 	const zend_property_info* info
 ) {
+	if (info->ce->type == ZEND_INTERNAL_CLASS) {
+		//shared by every thread, like the class itself
+		return (zend_property_info*) info;
+	}
+
 	zend_property_info* dup = zend_hash_index_find_ptr(&PMMPTHREAD_ZG(resolve), PMMPTHREAD_PTR_KEY(info));
 	if (dup) {
 		return dup;
 	}
 
-	if (info->ce->type == ZEND_INTERNAL_CLASS) {
-		dup = pemalloc(sizeof(zend_property_info), 1);
-	}
-	else {
-		dup = zend_arena_alloc(&CG(arena), sizeof(zend_property_info));
-	}
+	dup = zend_arena_alloc(&CG(arena), sizeof(zend_property_info));
 	memcpy(dup, info, sizeof(zend_property_info));
 
 	zend_hash_index_update_ptr(&PMMPTHREAD_ZG(resolve), PMMPTHREAD_PTR_KEY(info), dup);
@@ -296,7 +296,10 @@ static void prepare_class_property_table(const pmmpthread_ident_t* source, zend_
 		zend_class_mutable_data* evaluated = pmmpthread_evaluated_class_data(source, candidate);
 		zval* defaults = evaluated && evaluated->default_properties_table ? evaluated->default_properties_table : candidate->default_properties_table;
 
-		if(prepared->default_properties_table != NULL) {
+		if (prepared->default_properties_table != NULL) {
+			for (i = 0; i < prepared->default_properties_count; i++) {
+				zval_ptr_dtor(&prepared->default_properties_table[i]);
+			}
 			efree(prepared->default_properties_table);
 		}
 		prepared->default_properties_table = emalloc(
@@ -555,7 +558,7 @@ static HashTable* prepare_backed_enum_table(const pmmpthread_ident_t* owner, con
 	HashTable *result = emalloc(sizeof(HashTable));
 	zend_hash_init(result, 0, NULL, ZVAL_PTR_DTOR, 0);
 
-	HashPosition h;
+	zend_ulong h;
 	zend_string* key;
 	zval* val;
 	ZEND_HASH_FOREACH_KEY_VAL(candidate_table, h, key, val) {
@@ -566,7 +569,7 @@ static HashTable* prepare_backed_enum_table(const pmmpthread_ident_t* owner, con
 		}
 		if (key) {
 			zend_string* new_key = pmmpthread_copy_string(key);
-			zend_hash_add_new(result, key, &new_val);
+			zend_hash_add_new(result, new_key, &new_val);
 			zend_string_release(new_key);
 		}
 		else {
@@ -614,7 +617,7 @@ static zend_class_entry* pmmpthread_copy_entry(const pmmpthread_ident_t* source,
 
 	if (prepared->info.user.filename) {
 		zend_string *filename_copy;
-		if (!(filename_copy = zend_hash_find_ptr(&PMMPTHREAD_ZG(filenames), candidate->info.user.filename))) {
+		if (!(filename_copy = zend_hash_str_find_ptr(&PMMPTHREAD_ZG(filenames), ZSTR_VAL(candidate->info.user.filename), ZSTR_LEN(candidate->info.user.filename)))) {
 			filename_copy = pmmpthread_copy_string(candidate->info.user.filename);
 			zend_hash_add_ptr(&PMMPTHREAD_ZG(filenames), filename_copy, filename_copy);
 			zend_string_release(filename_copy);
@@ -810,8 +813,8 @@ static void pmmpthread_snapshot_anon_class(zend_class_entry* ce) {
 static void pmmpthread_isolate_new_classes(void) {
 	Bucket* start = CG(class_table)->arData;
 	Bucket* bucket = start + CG(class_table)->nNumUsed;
-	zend_class_entry* anon[16];
-	uint32_t anon_count = 0;
+	zend_class_entry** anon = NULL;
+	uint32_t anon_count = 0, anon_size = 0;
 
 	//new classes are at the end, and everything before them already has a slot
 	while (bucket-- > start) {
@@ -827,31 +830,37 @@ static void pmmpthread_isolate_new_classes(void) {
 		if (!(ce->ce_flags & ZEND_ACC_IMMUTABLE)) {
 			ZEND_MAP_PTR_NEW(ce->mutable_data);
 			if ((ce->ce_flags & (ZEND_ACC_ANON_CLASS|ZEND_ACC_LINKED)) == ZEND_ACC_ANON_CLASS) {
-				if (anon_count == sizeof(anon) / sizeof(anon[0])) {
-					//snapshotting adds to the table, so only once we're done walking it
-					while (anon_count > 0) {
-						pmmpthread_snapshot_anon_class(anon[--anon_count]);
-					}
-					pmmpthread_isolate_new_classes();
-					return;
+				if (anon_count == anon_size) {
+					anon_size = anon_size ? anon_size * 2 : 16;
+					anon = safe_erealloc(anon, anon_size, sizeof(zend_class_entry*), 0);
 				}
 				anon[anon_count++] = ce;
 			}
 		}
 	}
+	//snapshotting adds to the table, so only once we're done walking it
 	while (anon_count > 0) {
 		pmmpthread_snapshot_anon_class(anon[--anon_count]);
+	}
+	if (anon != NULL) {
+		efree(anon);
 	}
 }
 
 static zend_op_array* pmmpthread_compile_file(zend_file_handle *file_handle, int type) {
 	zend_op_array* op_array = pmmpthread_original_compile_file(file_handle, type);
+	if (op_array != NULL && op_array->filename != NULL && !ZSTR_IS_INTERNED(op_array->filename)) {
+		zend_string_hash_val(op_array->filename);
+	}
 	pmmpthread_isolate_new_classes();
 	return op_array;
 }
 
 static zend_op_array* pmmpthread_compile_string(zend_string *source_string, const char *filename, zend_compile_position position) {
 	zend_op_array* op_array = pmmpthread_original_compile_string(source_string, filename, position);
+	if (op_array != NULL && op_array->filename != NULL && !ZSTR_IS_INTERNED(op_array->filename)) {
+		zend_string_hash_val(op_array->filename);
+	}
 	pmmpthread_isolate_new_classes();
 	return op_array;
 }
@@ -1014,35 +1023,34 @@ static zend_class_entry* pmmpthread_create_entry(const pmmpthread_ident_t* sourc
 		return zend_lookup_class(candidate->name);
 	}
 
-	lookup = zend_string_tolower(candidate->name);
+	prepared = zend_hash_str_find_ptr_lc(EG(class_table), ZSTR_VAL(candidate->name), ZSTR_LEN(candidate->name));
+	if (prepared) {
+		if (
+			(prepared->ce_flags & (ZEND_ACC_ANON_CLASS|ZEND_ACC_LINKED)) == ZEND_ACC_ANON_CLASS &&
+			(candidate->ce_flags & (ZEND_ACC_ANON_CLASS|ZEND_ACC_LINKED)) == (ZEND_ACC_ANON_CLASS|ZEND_ACC_LINKED)
+		) {
+			//anonymous class that was unbound at initial copy, now bound on another thread (worker task stack?)
 
-	prepared = zend_hash_find_ptr(EG(class_table), lookup);
-	if(
-		prepared &&
-		(prepared->ce_flags & (ZEND_ACC_ANON_CLASS|ZEND_ACC_LINKED)) == ZEND_ACC_ANON_CLASS &&
-		(candidate->ce_flags & (ZEND_ACC_ANON_CLASS|ZEND_ACC_LINKED)) == (ZEND_ACC_ANON_CLASS|ZEND_ACC_LINKED)
-	){
-		//anonymous class that was unbound at initial copy, now bound on another thread (worker task stack?)
-
-		if (prepared->ce_flags & ZEND_ACC_IMMUTABLE) {
-			//we can't modify an immutable class; fallthru to full copy
-			prepared = NULL;
-		} else {
-			pmmpthread_complete_entry(source, candidate, prepared);
-			//linking added methods (e.g. from traits) which still point at the original class
-			zend_hash_apply_with_arguments(&prepared->function_table, pmmpthread_prepared_entry_function_prepare, 3, source, prepared, candidate);
-			if (do_late_bindings) {
-				//linking might cause new statics and constants to become visible
-				pmmpthread_prepared_entry_late_bindings(source, candidate, prepared);
+			if (prepared->ce_flags & ZEND_ACC_IMMUTABLE) {
+				//we can't modify an immutable class; fallthru to full copy
+				prepared = NULL;
+			} else {
+				pmmpthread_complete_entry(source, candidate, prepared);
+				//linking added methods (e.g. from traits) which still point at the original class
+				zend_hash_apply_with_arguments(&prepared->function_table, pmmpthread_prepared_entry_function_prepare, 3, source, prepared, candidate);
+				if (do_late_bindings) {
+					//linking might cause new statics and constants to become visible
+					pmmpthread_prepared_entry_late_bindings(source, candidate, prepared);
+				}
+				prepare_class_dependencies(source, prepared);
+				return prepared;
 			}
-			prepare_class_dependencies(source, prepared);
+		} else {
+			return prepared;
 		}
 	}
 
-	if (prepared) {
-		zend_string_release(lookup);
-		return prepared;
-	}
+	lookup = zend_string_tolower(candidate->name);
 
 	//this has to be synchronized every time we copy a new class after initial thread bootup, in case new immutable classes want to refer to new offsets in it
 	zend_map_ptr_extend(pmmpthread_exports_map_ptr_last(source));
@@ -1175,12 +1183,15 @@ static inline void pmmpthread_prepare_ini(const pmmpthread_ident_t* source) {
 						zend_hash_add_ptr(EG(modified_ini_directives), copied, entry[1]);
 					}
 
+					//handlers may keep pointing into the value, so it can't be the creator's
+					zend_string *value = pmmpthread_copy_string(entry[0]->value);
+
 					entry[1]->modifiable = 1;
-					entry[1]->on_modify(entry[1], entry[0]->value, entry[1]->mh_arg1, entry[1]->mh_arg2, entry[1]->mh_arg3, ZEND_INI_SYSTEM);
+					entry[1]->on_modify(entry[1], value, entry[1]->mh_arg1, entry[1]->mh_arg2, entry[1]->mh_arg3, ZEND_INI_SYSTEM);
 					if (entry[1]->modified && entry[1]->orig_value != entry[1]->value) {
 						zend_string_release(entry[1]->value);
 					}
-					entry[1]->value = pmmpthread_copy_string(entry[0]->value);
+					entry[1]->value = value;
 					entry[1]->modifiable = resmod;
 
 					zend_string_release(copied);
@@ -1377,6 +1388,11 @@ void pmmpthread_call_shutdown_functions(void) {
 
 /* {{{ */
 int pmmpthread_prepared_shutdown(void) {
+	//destructors and joins can wait for threads which need the globals lock to get anywhere, so they go first
+	pmmpthread_monitor_unwind(0);
+	zend_call_destructors();
+	pmmpthread_join_running_threads();
+
 	PMMPTHREAD_PREPARATION_BEGIN_CRITICAL() {
 		PG(report_memleaks) = 0;
 

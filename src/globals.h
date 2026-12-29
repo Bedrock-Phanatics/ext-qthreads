@@ -66,11 +66,15 @@ struct _pmmpthread_globals {
 	*/
 	struct _strings {
 		zend_string *run;
+		zend_string *collector;
 		struct _session {
 			zend_string *cache_limiter;
 			zend_string *use_cookies;
 		} session;
 	} strings;
+
+	zend_function *worker_default_collector;
+	zend_function *worker_default_stack;
 
 	unsigned int thread_count;
 }; /* }}} */
@@ -84,10 +88,12 @@ ZEND_EXTERN_MODULE_GLOBALS(pmmpthread)
 /* }}} */
 
 /* {{{ */
-zend_bool pmmpthread_globals_object_valid(pmmpthread_zend_object_t *address); /* }}} */
+zend_bool pmmpthread_globals_object_valid(pmmpthread_zend_object_t *address);
+zend_bool pmmpthread_globals_object_valid_nolock(pmmpthread_zend_object_t *address); /* }}} */
 
 /* {{{ */
-zend_bool pmmpthread_globals_object_delete(pmmpthread_zend_object_t *address); /* }}} */
+zend_bool pmmpthread_globals_object_delete(pmmpthread_zend_object_t *address);
+zend_bool pmmpthread_globals_object_delete_nolock(pmmpthread_zend_object_t *address); /* }}} */
 
 #if HAVE_PMMPTHREAD_EXT_SOCKETS_SUPPORT
 void pmmpthread_globals_shared_socket_track(PHP_SOCKET socket);

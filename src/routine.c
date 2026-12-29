@@ -91,6 +91,7 @@ static inline zend_result pmmpthread_routine_run_function(pmmpthread_zend_object
 			}
 		}
 	} zend_catch{
+		pmmpthread_monitor_unwind(0);
 		pmmpthread_monitor_add(&connection->ts_obj->monitor, PMMPTHREAD_MONITOR_ERROR);
 	} zend_end_try();
 
@@ -135,7 +136,6 @@ static void* pmmpthread_routine(pmmpthread_routine_arg_t* routine) {
 						pmmpthread_monitor_add(&ts_obj->monitor, PMMPTHREAD_MONITOR_ERROR);
 					}
 					pmmpthread_worker_add_garbage(thread->worker_data, &done_tasks_cache, &connection);
-					zval_ptr_dtor(&connection);
 
 					if (task_result == FAILURE) {
 						//we may have run out of memory or some error that left the interpreter in an unusable state
@@ -143,6 +143,8 @@ static void* pmmpthread_routine(pmmpthread_routine_arg_t* routine) {
 					}
 				}
 			}
+		} zend_catch {
+			pmmpthread_monitor_unwind(0);
 		} zend_end_try();
 
 		pmmpthread_call_shutdown_functions();
@@ -248,17 +250,9 @@ zend_bool pmmpthread_join(pmmpthread_zend_object_t* thread) {
 	pmmpthread_monitor_wait_until(&thread->ts_obj->monitor, PMMPTHREAD_MONITOR_AWAIT_JOIN);
 
 	//now, synchronize all object properties that may have been assigned by the thread
-	if (pmmpthread_monitor_lock(&thread->ts_obj->monitor)) {
-		pmmpthread_store_full_sync_local_properties(&thread->std);
-		pmmpthread_monitor_unlock(&thread->ts_obj->monitor);
-	}
-	if (thread->worker_data != NULL) {
-		pmmpthread_worker_sync_collectable_tasks(thread->worker_data);
-	}
-	pmmpthread_zend_object_t* user_globals = PMMPTHREAD_ZG(thread_shared_globals);
-	if (pmmpthread_monitor_lock(&user_globals->ts_obj->monitor)) {
-		pmmpthread_store_full_sync_local_properties(&user_globals->std);
-		pmmpthread_monitor_unlock(&user_globals->ts_obj->monitor);
+	pmmpthread_store_full_sync_local_properties(&thread->std);
+	if (PMMPTHREAD_ZG(thread_shared_globals) != NULL) {
+		pmmpthread_store_full_sync_local_properties(&PMMPTHREAD_ZG(thread_shared_globals)->std);
 	}
 
 	pmmpthread_monitor_add(&thread->ts_obj->monitor, PMMPTHREAD_MONITOR_EXIT);

@@ -24,7 +24,13 @@
 #	include <valgrind/drd.h>
 #endif
 
-static HashTable* pmmpthread_copy_hash(const pmmpthread_ident_t* owner, HashTable* source);
+/* {{{ references being copied further up the stack, so arrays that contain themselves don't recurse forever */
+typedef struct _pmmpthread_copy_ref_t {
+	const zend_reference* ref;
+	const struct _pmmpthread_copy_ref_t* outer;
+} pmmpthread_copy_ref_t; /* }}} */
+
+static HashTable* pmmpthread_copy_hash(const pmmpthread_ident_t* owner, HashTable* source, const pmmpthread_copy_ref_t* refs);
 static zend_ast_ref* pmmpthread_copy_ast(const pmmpthread_ident_t* owner, zend_ast* ast);
 static void* pmmpthread_copy_ast_tree(const pmmpthread_ident_t* owner, zend_ast* ast, void* buf);
 
@@ -49,11 +55,19 @@ zend_string* pmmpthread_copy_string(zend_string* s) {
 	return ret;
 }
 
-int pmmpthread_copy_zval(const pmmpthread_ident_t* owner, zval* dest, zval* source) {
+static int pmmpthread_copy_zval_ex(const pmmpthread_ident_t* owner, zval* dest, zval* source, const pmmpthread_copy_ref_t* refs) {
 	if (Z_TYPE_P(source) == IS_INDIRECT)
-		return pmmpthread_copy_zval(owner, dest, Z_INDIRECT_P(source));
-	if (Z_TYPE_P(source) == IS_REFERENCE)
-		return pmmpthread_copy_zval(owner, dest, &Z_REF_P(source)->val);
+		return pmmpthread_copy_zval_ex(owner, dest, Z_INDIRECT_P(source), refs);
+	if (Z_TYPE_P(source) == IS_REFERENCE) {
+		pmmpthread_copy_ref_t ref = {Z_REF_P(source), refs};
+
+		for (; refs != NULL; refs = refs->outer) {
+			if (refs->ref == ref.ref) {
+				return FAILURE;
+			}
+		}
+		return pmmpthread_copy_zval_ex(owner, dest, &Z_REF_P(source)->val, &ref);
+	}
 
 	int result = FAILURE;
 	switch (Z_TYPE_P(source)) {
@@ -75,15 +89,16 @@ int pmmpthread_copy_zval(const pmmpthread_ident_t* owner, zval* dest, zval* sour
 		if (Z_ARRVAL_P(source) == &zend_empty_array) {
 			ZVAL_EMPTY_ARRAY(dest);
 		} else {
-			ZVAL_ARR(dest, pmmpthread_copy_hash(owner, Z_ARRVAL_P(source)));
+			ZVAL_ARR(dest, pmmpthread_copy_hash(owner, Z_ARRVAL_P(source), refs));
 		}
 		result = SUCCESS;
 		break;
 
 	case IS_OBJECT:
 		if (instanceof_function(Z_OBJCE_P(source), pmmpthread_ce_thread_safe)) {
-			pmmpthread_object_connect(PMMPTHREAD_FETCH_FROM(Z_OBJ_P(source)), dest);
-			result = SUCCESS;
+			if (pmmpthread_object_connect(PMMPTHREAD_FETCH_FROM(Z_OBJ_P(source)), dest)) {
+				result = SUCCESS;
+			}
 		}
 		else if (instanceof_function(Z_OBJCE_P(source), zend_ce_closure)) {
 			//no exceptions here - we're probably in a class copy context
@@ -92,6 +107,7 @@ int pmmpthread_copy_zval(const pmmpthread_ident_t* owner, zval* dest, zval* sour
 		else if ((Z_OBJCE_P(source)->ce_flags & ZEND_ACC_ENUM) != 0) {
 			result = pmmpthread_resolve_enum_reference(
 				pmmpthread_prepare_single_class(owner, Z_OBJCE_P(source)),
+				Z_OBJCE_P(source)->name,
 				Z_STR_P(zend_enum_fetch_case_name(Z_OBJ_P(source))),
 				dest
 			);
@@ -108,7 +124,11 @@ int pmmpthread_copy_zval(const pmmpthread_ident_t* owner, zval* dest, zval* sour
 	return result;
 }
 
-static HashTable* pmmpthread_copy_hash(const pmmpthread_ident_t* owner, HashTable* source) {
+int pmmpthread_copy_zval(const pmmpthread_ident_t* owner, zval* dest, zval* source) {
+	return pmmpthread_copy_zval_ex(owner, dest, source, NULL);
+}
+
+static HashTable* pmmpthread_copy_hash(const pmmpthread_ident_t* owner, HashTable* source, const pmmpthread_copy_ref_t* refs) {
 	zval newzval;
 
 	zend_ulong h;
@@ -127,7 +147,7 @@ static HashTable* pmmpthread_copy_hash(const pmmpthread_ident_t* owner, HashTabl
 	zend_hash_init(ht, source->nNumUsed, NULL, source->pDestructor, persistent);
 
 	ZEND_HASH_FOREACH_KEY_VAL(source, h, key, val) {
-		if (pmmpthread_copy_zval(owner, &newzval, val) == FAILURE) {
+		if (pmmpthread_copy_zval_ex(owner, &newzval, val, refs) == FAILURE) {
 			continue;
 		}
 
@@ -305,6 +325,10 @@ static HashTable* pmmpthread_copy_statics(const pmmpthread_ident_t* owner, HashT
 			NULL, ZVAL_PTR_DTOR, 0);
 
 		while (b != end) {
+			if (b->key == NULL) {
+				b++;
+				continue;
+			}
 			zend_string* name = pmmpthread_copy_string(b->key);
 			zval* next = &b->val;
 			zval copy;
@@ -602,7 +626,7 @@ static inline zend_function* pmmpthread_copy_user_function(const pmmpthread_iden
 		op_array->doc_comment = pmmpthread_copy_string(op_array->doc_comment);
 	}
 
-	if (!(filename_copy = zend_hash_find_ptr(&PMMPTHREAD_ZG(filenames), op_array->filename))) {
+	if (!(filename_copy = zend_hash_str_find_ptr(&PMMPTHREAD_ZG(filenames), ZSTR_VAL(op_array->filename), ZSTR_LEN(op_array->filename)))) {
 		filename_copy = pmmpthread_copy_string(op_array->filename);
 		zend_hash_add_ptr(&PMMPTHREAD_ZG(filenames), filename_copy, filename_copy);
 		zend_string_release(filename_copy);
@@ -761,9 +785,12 @@ zend_result pmmpthread_copy_closure(const pmmpthread_ident_t* owner, zend_closur
 			origin_class = closure_obj->func.common.scope;
 		}
 
+		//function tables are keyed by lowercase name, and the name itself belongs to another thread
+		zend_string* name = closure_obj->func.common.function_name;
+
 		if (origin_class != NULL) {
 			zend_class_entry* local_class = pmmpthread_prepare_single_class(owner, origin_class);
-			func_def = (zend_function*)zend_hash_find_ptr(&local_class->function_table, closure_obj->func.common.function_name);
+			func_def = (zend_function*)zend_hash_str_find_ptr_lc(&local_class->function_table, ZSTR_VAL(name), ZSTR_LEN(name));
 
 			if (func_def == NULL) {
 				//this could happen if a different version of the class was autoloaded onto this thread
@@ -773,14 +800,14 @@ zend_result pmmpthread_copy_closure(const pmmpthread_ident_t* owner, zend_closur
 						0,
 						"First-class callable references an unknown class method %s::%s()",
 						ZSTR_VAL(local_class->name),
-						ZSTR_VAL(closure_obj->func.common.function_name)
+						ZSTR_VAL(name)
 					);
 				}
-
+				zval_ptr_dtor(&this_zv);
 				return FAILURE;
 			}
 		} else {
-			func_def = (zend_function*)zend_hash_find_ptr(EG(function_table), closure_obj->func.common.function_name);
+			func_def = (zend_function*)zend_hash_str_find_ptr_lc(EG(function_table), ZSTR_VAL(name), ZSTR_LEN(name));
 
 			if (func_def == NULL) {
 				//the referenced function isn't available in the local EG(function_table)
@@ -791,18 +818,23 @@ zend_result pmmpthread_copy_closure(const pmmpthread_ident_t* owner, zend_closur
 						pmmpthread_ce_connection_exception,
 						0,
 						"First-class callable references an unknown function %s()",
-						ZSTR_VAL(closure_obj->func.common.function_name)
+						ZSTR_VAL(name)
 					);
 				}
+				zval_ptr_dtor(&this_zv);
 				return FAILURE;
 			}
 		}
 
+		zend_class_entry* scope = pmmpthread_prepare_single_class(owner, closure_obj->func.common.scope);
+		zend_class_entry* called_scope = closure_obj->called_scope == closure_obj->func.common.scope
+			? scope
+			: pmmpthread_prepare_single_class(owner, closure_obj->called_scope);
 		zend_create_fake_closure(
 			pzval,
 			func_def,
-			pmmpthread_prepare_single_class(owner, closure_obj->func.common.scope),
-			pmmpthread_prepare_single_class(owner, closure_obj->called_scope),
+			scope,
+			called_scope,
 			&this_zv
 		);
 	} else {
@@ -825,11 +857,15 @@ zend_result pmmpthread_copy_closure(const pmmpthread_ident_t* owner, zend_closur
 		//before 8.5 the closure's static_variables are its bound variables, so they mustn't go into the definition
 		func_def = pmmpthread_copy_function_ex(owner, &closure_obj->func, PHP_VERSION_ID >= 80500);
 
+		zend_class_entry* scope = pmmpthread_prepare_single_class(owner, closure_obj->func.common.scope);
+		zend_class_entry* called_scope = closure_obj->called_scope == closure_obj->func.common.scope
+			? scope
+			: pmmpthread_prepare_single_class(owner, closure_obj->called_scope);
 		zend_create_closure(
 			pzval,
 			func_def,
-			pmmpthread_prepare_single_class(owner, closure_obj->func.common.scope),
-			pmmpthread_prepare_single_class(owner, closure_obj->called_scope),
+			scope,
+			called_scope,
 			&this_zv
 		);
 		if (static_variables != NULL) {
@@ -858,7 +894,7 @@ zend_result pmmpthread_copy_closure(const pmmpthread_ident_t* owner, zend_closur
 } /* }}} */
 
 /* {{{ TODO: not sure this really belongs in this unit */
-zend_result pmmpthread_resolve_enum_reference(zend_class_entry* enum_ce, zend_string* case_name, zval* pzval) {
+zend_result pmmpthread_resolve_enum_reference(zend_class_entry* enum_ce, zend_string* class_name, zend_string* case_name, zval* pzval) {
 	zend_result result = FAILURE;
 
 	if (enum_ce && enum_ce->ce_flags & ZEND_ACC_ENUM && zend_hash_exists(CE_CONSTANTS_TABLE(enum_ce), case_name)) {
@@ -873,7 +909,7 @@ zend_result pmmpthread_resolve_enum_reference(zend_class_entry* enum_ce, zend_st
 		zend_throw_error(
 			NULL,
 			"pmmpthread failed to restore enum case %s::%s because either it or the class does not exist",
-			ZSTR_VAL(enum_ce->name),
+			enum_ce ? ZSTR_VAL(enum_ce->name) : (class_name ? ZSTR_VAL(class_name) : "<unknown>"),
 			ZSTR_VAL(case_name)
 		);
 	}

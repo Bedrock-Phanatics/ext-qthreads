@@ -21,6 +21,7 @@
 #endif
 
 #include <src/pmmpthread.h>
+#include <src/globals.h>
 #include "worker.h"
 #include "queue.h"
 
@@ -39,18 +40,10 @@
 #ifdef _MSC_VER
 #	define PMMPTHREAD_HINT_LOAD(p) (*(volatile zend_bool*) (p))
 #	define PMMPTHREAD_HINT_STORE(p, v) (*(volatile zend_bool*) (p) = (v))
-#	define PMMPTHREAD_CPU_RELAX() YieldProcessor()
 #else
 #	include <sched.h>
 #	define PMMPTHREAD_HINT_LOAD(p) __atomic_load_n((p), __ATOMIC_RELAXED)
 #	define PMMPTHREAD_HINT_STORE(p, v) __atomic_store_n((p), (v), __ATOMIC_RELAXED)
-#	if defined(__x86_64__) || defined(__i386__)
-#		define PMMPTHREAD_CPU_RELAX() __builtin_ia32_pause()
-#	elif defined(__aarch64__)
-#		define PMMPTHREAD_CPU_RELAX() __asm__ __volatile__("yield")
-#	else
-#		define PMMPTHREAD_CPU_RELAX() ((void) 0)
-#	endif
 #endif
 
 //waking a sleeping worker costs the submitter a syscall, often more than running a small task. So while tasks keep
@@ -64,7 +57,8 @@ struct _pmmpthread_worker_data_t {
 	pmmpthread_queue gc;
 	pmmpthread_queue_item_t *running;
 	zend_ulong tasks_collected;
-	pmmpthread_queue *collecting; //tasks the creator is running collectors on, see pmmpthread_worker_collect_tasks()
+	pmmpthread_queue collecting; //tasks the creator is running collectors on, see pmmpthread_worker_collect_tasks()
+	zend_bool in_collect;
 	zend_bool pending; //PMMPTHREAD_HINT_* only
 	zend_bool sleeping;
 	zend_bool spin_pays; //set by the last submitter, see pmmpthread_worker_submitted()
@@ -99,6 +93,7 @@ void pmmpthread_worker_data_free(pmmpthread_worker_data_t *worker_data) {
 	if (pmmpthread_monitor_lock(monitor)) {
 		pmmpthread_queue_clean(&worker_data->queue);
 		pmmpthread_queue_clean(&worker_data->gc);
+		pmmpthread_queue_clean(&worker_data->collecting);
 
 		//we should never be freeing worker_data for a worker with active tasks
 		ZEND_ASSERT(worker_data->running == NULL);
@@ -120,13 +115,10 @@ static void pmmpthread_worker_submitted(pmmpthread_worker_data_t *worker_data, z
 	PMMPTHREAD_ZG(submit_gap) = PMMPTHREAD_ZG(submit_gap) - PMMPTHREAD_ZG(submit_gap) / 8 + gap / 8;
 	worker_data->spin_pays = 2 * PMMPTHREAD_ZG(wake_cost) > PMMPTHREAD_ZG(submit_gap);
 
-	if (notify) {
-		zend_bool waking = worker_data->sleeping;
+	if (notify && worker_data->sleeping) {
 		pmmpthread_monitor_notify(worker_data->monitor);
-		if (waking) {
-			uint64_t cost = pmmpthread_hrtime() - now;
-			PMMPTHREAD_ZG(wake_cost) = PMMPTHREAD_ZG(wake_cost) == 0 ? cost : PMMPTHREAD_ZG(wake_cost) - PMMPTHREAD_ZG(wake_cost) / 8 + cost / 8;
-		}
+		uint64_t cost = pmmpthread_hrtime() - now;
+		PMMPTHREAD_ZG(wake_cost) = PMMPTHREAD_ZG(wake_cost) == 0 ? cost : PMMPTHREAD_ZG(wake_cost) - PMMPTHREAD_ZG(wake_cost) / 8 + cost / 8;
 	}
 }
 
@@ -144,7 +136,7 @@ zend_long pmmpthread_worker_add_task(pmmpthread_worker_data_t *worker_data, zval
 		PMMPTHREAD_HINT_STORE(&worker_data->pending, 1);
 		if (pmmpthread_worker_spin_max_ns > 0) {
 			pmmpthread_worker_submitted(worker_data, size == 0);
-		} else if (!size) {
+		} else if (!size && worker_data->sleeping) {
 			pmmpthread_monitor_notify(worker_data->monitor);
 		}
 		size = worker_data->queue.size;
@@ -162,7 +154,7 @@ void pmmpthread_worker_add_garbage(pmmpthread_worker_data_t *worker_data, pmmpth
 		worker_data->running = NULL;
 		pmmpthread_monitor_notify(worker_data->monitor); //in case the main thread is waiting for a task
 		pmmpthread_monitor_unlock(worker_data->monitor);
-		pmmpthread_queue_push_new(done_tasks_cache, work_zval);
+		pmmpthread_queue_push_move(done_tasks_cache, work_zval);
 	} else {
 		ZEND_ASSERT(0);
 	}
@@ -174,6 +166,9 @@ zend_long pmmpthread_worker_dequeue_task(pmmpthread_worker_data_t *worker_data, 
 	if (pmmpthread_monitor_lock(worker_data->monitor)) {
 		//as counterintuitive as this looks, it is in fact expected behaviour :(
 		size = pmmpthread_queue_shift(&worker_data->queue, value, PMMPTHREAD_STACK_FREE);
+		if (worker_data->queue.head == NULL) {
+			PMMPTHREAD_HINT_STORE(&worker_data->pending, 0);
+		}
 		pmmpthread_monitor_unlock(worker_data->monitor);
 	}
 
@@ -183,48 +178,67 @@ zend_long pmmpthread_worker_dequeue_task(pmmpthread_worker_data_t *worker_data, 
 zend_long pmmpthread_worker_collect_tasks(pmmpthread_worker_data_t *worker_data, pmmpthread_call_t *call, pmmpthread_worker_collect_function_t collect) {
 	zend_long size = 0;
 	zend_long tasks_collected = 0;
-	pmmpthread_queue done;
+	pmmpthread_queue *done = &worker_data->collecting;
 
 	if (!pmmpthread_monitor_lock(worker_data->monitor)) {
 		return 0;
 	}
-	if (worker_data->collecting) {
-		//called from a collector; collecting here too would mess up the order the worker frees its connections in
-		size = (worker_data->queue.size + worker_data->gc.size + worker_data->collecting->size) + (worker_data->running != NULL ? 1 : 0);
+	if (worker_data->in_collect || worker_data->gc.head == NULL) {
+		//either called from a collector (collecting here too would mess up the order the worker frees its connections in)
+		//or nothing finished yet
+		size = (worker_data->queue.size + worker_data->gc.size + done->size) + (worker_data->running != NULL ? 1 : 0);
 		pmmpthread_monitor_unlock(worker_data->monitor);
 		return size;
 	}
 	//the worker would block on its monitor while we run collectors and free tasks, so do that without it
-	done = worker_data->gc;
+	*done = worker_data->gc;
 	memset(&worker_data->gc, 0, sizeof(pmmpthread_queue));
-	worker_data->collecting = &done;
+	worker_data->in_collect = 1;
 	pmmpthread_monitor_unlock(worker_data->monitor);
 
-	while (done.head) {
-		pmmpthread_store_full_sync_local_properties(Z_OBJ(done.head->value));
-		if (!collect(call, &done.head->value)) {
-			break;
+	zend_bool is_default_collector = (collect == pmmpthread_worker_collect_function && call != NULL && call->fcc.function_handler == PMMPTHREAD_G(worker_default_collector));
+
+	while (done->head) {
+		zend_object *task_obj = Z_OBJ(done->head->value);
+		if (is_default_collector) {
+			//if this queue holds the only reference on the creator thread and there is no destructor,
+			//we only need to sync if the task references nested ThreadSafe objects
+			if (GC_REFCOUNT(task_obj) == 1 && task_obj->ce->destructor == NULL) {
+				pmmpthread_store_sync_discarded(task_obj);
+			} else {
+				pmmpthread_store_full_sync_local_properties(task_obj);
+			}
+		} else {
+			pmmpthread_store_full_sync_local_properties(task_obj);
+			if (!collect(call, &done->head->value)) {
+				break;
+			}
 		}
-		pmmpthread_queue_shift(&done, NULL, PMMPTHREAD_STACK_FREE);
+		pmmpthread_queue_shift(done, NULL, PMMPTHREAD_STACK_FREE);
 		tasks_collected++;
 	}
 
 	if (pmmpthread_monitor_lock(worker_data->monitor)) {
-		if (done.head) {
+		if (done->head) {
 			//uncollected tasks go back in front of the ones finished meanwhile
-			done.tail->next = worker_data->gc.head;
+			done->tail->next = worker_data->gc.head;
 			if (worker_data->gc.head) {
-				worker_data->gc.head->prev = done.tail;
+				worker_data->gc.head->prev = done->tail;
 			} else {
-				worker_data->gc.tail = done.tail;
+				worker_data->gc.tail = done->tail;
 			}
-			worker_data->gc.head = done.head;
-			worker_data->gc.size += done.size;
+			worker_data->gc.head = done->head;
+			worker_data->gc.size += done->size;
+			memset(done, 0, sizeof(pmmpthread_queue));
 		}
-		worker_data->collecting = NULL;
+		worker_data->in_collect = 0;
 		if (tasks_collected > 0) {
 			worker_data->tasks_collected += tasks_collected;
-			pmmpthread_monitor_add(worker_data->monitor, PMMPTHREAD_MONITOR_COLLECT_GARBAGE);
+			pmmpthread_monitor_state_store(worker_data->monitor, worker_data->monitor->state | PMMPTHREAD_MONITOR_COLLECT_GARBAGE);
+			PMMPTHREAD_HINT_STORE(&worker_data->pending, 1);
+			if (worker_data->sleeping) {
+				pmmpthread_monitor_notify(worker_data->monitor);
+			}
 		}
 
 		size = (worker_data->queue.size + worker_data->gc.size) + (worker_data->running != NULL ? 1 : 0);
@@ -235,31 +249,33 @@ zend_long pmmpthread_worker_collect_tasks(pmmpthread_worker_data_t *worker_data,
 	return size;
 }
 
-/* {{{ Runs a pmmpthread_store_full_sync_local_properties() on every task in the GC queue, to ensure availability of properties */
-static void pmmpthread_worker_sync_tasks(pmmpthread_queue_item_t* item) {
-	while (item) {
-		pmmpthread_zend_object_t* threaded = PMMPTHREAD_FETCH_FROM(Z_OBJ(item->value));
-		if (pmmpthread_monitor_lock(&threaded->ts_obj->monitor)) {
-			pmmpthread_store_full_sync_local_properties(Z_OBJ(item->value));
-			pmmpthread_monitor_unlock(&threaded->ts_obj->monitor);
-		}
-		item = item->next;
+/* {{{ makes the properties of finished tasks available to the creator. Tasks take their own monitors while syncing,
+	which their users may hold while waiting for ours, so they're synced without it */
+void pmmpthread_worker_sync_collectable_tasks(pmmpthread_worker_data_t* worker_data) {
+	zval *tasks = NULL;
+	zend_long count = 0;
+
+	if (!pmmpthread_monitor_lock(worker_data->monitor)) {
+		return;
 	}
-}
-
-zend_result pmmpthread_worker_sync_collectable_tasks(pmmpthread_worker_data_t* worker_data) {
-	if (pmmpthread_monitor_lock(worker_data->monitor)) {
-		pmmpthread_worker_sync_tasks(worker_data->gc.head);
-		if (worker_data->collecting != NULL) {
-			//only the creator collects, and it's the one calling this
-			pmmpthread_worker_sync_tasks(worker_data->collecting->head);
+	if (worker_data->gc.size + worker_data->collecting.size > 0) {
+		tasks = safe_emalloc(worker_data->gc.size + worker_data->collecting.size, sizeof(zval), 0);
+		for (pmmpthread_queue_item_t* item = worker_data->gc.head; item != NULL; item = item->next) {
+			ZVAL_COPY(&tasks[count++], &item->value);
 		}
-
-		pmmpthread_monitor_unlock(worker_data->monitor);
-		return SUCCESS;
+		for (pmmpthread_queue_item_t* item = worker_data->collecting.head; item != NULL; item = item->next) {
+			ZVAL_COPY(&tasks[count++], &item->value);
+		}
 	}
+	pmmpthread_monitor_unlock(worker_data->monitor);
 
-	return FAILURE;
+	for (zend_long i = 0; i < count; i++) {
+		pmmpthread_store_full_sync_local_properties(Z_OBJ(tasks[i]));
+		zval_ptr_dtor(&tasks[i]);
+	}
+	if (tasks != NULL) {
+		efree(tasks);
+	}
 } /* }}} */
 
 static void pmmpthread_worker_spin(pmmpthread_worker_data_t *worker_data, uint64_t deadline) {
@@ -303,12 +319,20 @@ pmmpthread_monitor_state_t pmmpthread_worker_next_task(pmmpthread_worker_data_t 
 	if (pmmpthread_monitor_lock(monitor)) {
 		while (1) {
 			if (monitor->state & PMMPTHREAD_MONITOR_COLLECT_GARBAGE) {
-				for (zend_long i = 0; i < worker_data->tasks_collected; i++) {
+				zend_long collected = worker_data->tasks_collected;
+
+				worker_data->tasks_collected = 0;
+				pmmpthread_monitor_state_store(monitor, monitor->state & ~PMMPTHREAD_MONITOR_COLLECT_GARBAGE);
+				pmmpthread_monitor_notify(monitor);
+				//releasing a task takes its monitor, which its users may hold while calling into this worker
+				pmmpthread_monitor_unlock(monitor);
+				while (collected-- > 0) {
 					pmmpthread_queue_shift(done_tasks_cache, NULL, PMMPTHREAD_STACK_FREE);
 				}
-				worker_data->tasks_collected = 0;
-				monitor->state &= ~PMMPTHREAD_MONITOR_COLLECT_GARBAGE;
-				pmmpthread_monitor_notify(monitor);
+				if (!pmmpthread_monitor_lock(monitor)) {
+					return PMMPTHREAD_MONITOR_JOINED;
+				}
+				continue;
 			}
 			if (worker_data->queue.head) {
 				if (worker_data->idle_since != 0) {
@@ -369,7 +393,7 @@ zend_get_gc_buffer* pmmpthread_worker_get_gc_extra(pmmpthread_worker_data_t* wor
 			item = item->next;
 		}
 
-		item = worker_data->collecting != NULL ? worker_data->collecting->head : NULL;
+		item = worker_data->collecting.head;
 		while (item != NULL) {
 			zend_get_gc_buffer_add_zval(buffer, &item->value);
 			item = item->next;
@@ -383,27 +407,22 @@ zend_get_gc_buffer* pmmpthread_worker_get_gc_extra(pmmpthread_worker_data_t* wor
 
 /* {{{ */
 zend_bool pmmpthread_worker_collect_function(pmmpthread_call_t* call, zval* collectable) {
-	zval result;
+	zval param, result;
 	zend_bool remove = 0;
 
+	//a by-reference collector would turn the queued task into a reference, so it gets a copy
+	ZVAL_COPY(&param, collectable);
 	ZVAL_UNDEF(&result);
 
 	call->fci.retval = &result;
+	call->fci.params = &param;
+	call->fci.param_count = 1;
 
-	zend_fcall_info_argn(&call->fci, 1, collectable);
-
-	if (zend_call_function(&call->fci, &call->fcc) != SUCCESS) {
-		return remove;
-	}
-
-	zend_fcall_info_args_clear(&call->fci, 1);
-
-	if (Z_TYPE(result) != IS_UNDEF) {
-		if (zend_is_true(&result)) {
-			remove = 1;
-		}
+	if (zend_call_function(&call->fci, &call->fcc) == SUCCESS && Z_TYPE(result) != IS_UNDEF) {
+		remove = zend_is_true(&result);
 		zval_ptr_dtor(&result);
 	}
+	zval_ptr_dtor(&param);
 
 	return remove;
 } /* }}} */

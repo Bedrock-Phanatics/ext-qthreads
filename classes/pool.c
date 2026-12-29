@@ -17,6 +17,8 @@
  */
 
 #include <src/pmmpthread.h>
+#include <src/globals.h>
+#include <src/prepare.h>
 
 #define Pool_method(name) PHP_METHOD(pmmp_thread_Pool, name)
 
@@ -38,6 +40,11 @@ Pool_method(__construct)
 		Z_PARAM_LONG(options)
 	ZEND_PARSE_PARAMETERS_END();
 
+	if (size < 0) {
+		zend_argument_value_error(1, "must be greater than or equal to 0");
+		RETURN_THROWS();
+	}
+
 	if (options & ~(zend_long) (PMMPTHREAD_INHERIT_ALL | PMMPTHREAD_ALLOW_HEADERS)) {
 		zend_argument_value_error(4, "must be a combination of Thread::INHERIT_* and Thread::ALLOW_HEADERS flags");
 		RETURN_THROWS();
@@ -48,6 +55,7 @@ Pool_method(__construct)
 	if (!instanceof_function(clazz, pmmpthread_ce_worker)) {
 		zend_throw_exception_ex(NULL, 0,
 			"The class provided (%s) does not extend Worker", clazz->name->val);
+		RETURN_THROWS();
 	}
 
 	zend_update_property_long(Z_OBJCE_P(getThis()), Z_OBJ_P(getThis()), ZEND_STRL("size"), size);
@@ -71,28 +79,53 @@ Pool_method(resize) {
 		Z_PARAM_LONG(newsize)
 	ZEND_PARSE_PARAMETERS_END();
 
+	if (newsize < 0) {
+		zend_argument_value_error(1, "must be greater than or equal to 0");
+		RETURN_THROWS();
+	}
+
 	workers = zend_read_property(Z_OBJCE_P(getThis()), Z_OBJ_P(getThis()), ZEND_STRL("workers"), 1, &tmp[0]);
 	size = zend_read_property(Z_OBJCE_P(getThis()), Z_OBJ_P(getThis()), ZEND_STRL("size"), 1, &tmp[1]);
 
-	if (Z_TYPE_P(workers) == IS_ARRAY &&
-		newsize < zend_hash_num_elements(Z_ARRVAL_P(workers))) {
-		do {
-			zval *worker = NULL;
-			zend_long top = zend_hash_num_elements(Z_ARRVAL_P(workers));
+	while (Z_TYPE_P(workers) == IS_ARRAY && newsize < zend_hash_num_elements(Z_ARRVAL_P(workers))) {
+		zend_long top = zend_hash_num_elements(Z_ARRVAL_P(workers)) - 1;
+		zval *worker = zend_hash_index_find(Z_ARRVAL_P(workers), top);
 
-			if ((worker = zend_hash_index_find(
-				Z_ARRVAL_P(workers), top-1))) {
-				zend_call_method(
-					Z_OBJ_P(worker), Z_OBJCE_P(worker), NULL, ZEND_STRL("shutdown"), NULL, 0, NULL, NULL);
-
-			}
-
-			zend_hash_index_del(Z_ARRVAL_P(workers), top-1);
-		} while (zend_hash_num_elements(Z_ARRVAL_P(workers)) != newsize);
+		if (worker == NULL) {
+			//a subclass rearranged the workers, so there's no last one to stop
+			break;
+		}
+		zend_call_method(
+			Z_OBJ_P(worker), Z_OBJCE_P(worker), NULL, ZEND_STRL("shutdown"), NULL, 0, NULL, NULL);
+		zend_hash_index_del(Z_ARRVAL_P(workers), top);
 	}
 
 	ZVAL_LONG(size, newsize);
 } /* }}} */
+
+static void pmmpthread_pool_stack_worker(zval *selected, zval *task) {
+	zend_class_entry *ce = Z_OBJCE_P(selected);
+	if (ce == pmmpthread_ce_worker || zend_hash_str_find_ptr(&ce->function_table, "stack", sizeof("stack") - 1) == PMMPTHREAD_G(worker_default_stack)) {
+		pmmpthread_zend_object_t *thread = PMMPTHREAD_FETCH_FROM(Z_OBJ_P(selected));
+		if (!PMMPTHREAD_IN_CREATOR(thread)) {
+			zend_throw_exception_ex(spl_ce_RuntimeException,
+				0, "only the creator of this %s may call stack",
+				thread->std.ce->name->val);
+			return;
+		}
+		pmmpthread_exports_publish();
+		if (pmmpthread_worker_add_task(thread->worker_data, task) < 0) {
+			zend_throw_exception_ex(
+				spl_ce_RuntimeException,
+				0,
+				"this %s is no longer running and cannot accept tasks",
+				ZSTR_VAL(thread->std.ce->name)
+			);
+		}
+		return;
+	}
+	zend_call_method(Z_OBJ_P(selected), ce, NULL, ZEND_STRL("stack"), NULL, 1, task, NULL);
+}
 
 /* {{{ proto integer Pool::submit(Runnable task)
 	Will submit the given task to the next worker in the pool, by default workers are selected round robin */
@@ -119,6 +152,12 @@ Pool_method(submit) {
 
 	if (Z_TYPE_P(workers) != IS_ARRAY)
 		array_init(workers);
+
+	if (Z_LVAL_P(size) <= 0) {
+		zend_throw_exception_ex(spl_ce_RuntimeException, 0,
+			"Cannot submit tasks to a Pool with size " ZEND_LONG_FMT, Z_LVAL_P(size));
+		RETURN_THROWS();
+	}
 
 	if (Z_LVAL_P(last) >= Z_LVAL_P(size))
 		ZVAL_LONG(last, 0);
@@ -180,6 +219,11 @@ Pool_method(submit) {
 
 				if (Z_TYPE(retval) != IS_UNDEF)
 					zval_ptr_dtor(&retval);
+
+				if (EG(exception)) {
+					zval_ptr_dtor(&worker);
+					RETURN_THROWS();
+				}
 			}
 
 			zval options, tmp_options;
@@ -187,6 +231,12 @@ Pool_method(submit) {
 				zend_read_property(Z_OBJCE_P(getThis()), Z_OBJ_P(getThis()), ZEND_STRL("workerOptions"), 1, &tmp_options)));
 
 			zend_call_method_with_1_params(Z_OBJ_P(&worker), Z_OBJCE(worker), NULL, "start", NULL, &options);
+
+			if (EG(exception)) {
+				//kept, it would take tasks it never runs
+				zval_ptr_dtor(&worker);
+				RETURN_THROWS();
+			}
 		}
 
 		selected = zend_hash_index_update(
@@ -194,7 +244,10 @@ Pool_method(submit) {
 
 	}
 
-	zend_call_method(Z_OBJ_P(selected), Z_OBJCE_P(selected), NULL, ZEND_STRL("stack"), NULL, 1, task, NULL);
+	pmmpthread_pool_stack_worker(selected, task);
+	if (EG(exception)) {
+		RETURN_THROWS();
+	}
 	ZVAL_LONG(return_value, Z_LVAL_P(last));
 	Z_LVAL_P(last)++;
 } /* }}} */
@@ -219,9 +272,10 @@ Pool_method(submitTo) {
 		array_init(workers);
 
 	if ((selected = zend_hash_index_find(Z_ARRVAL_P(workers), worker))) {
-		zend_call_method(Z_OBJ_P(selected),
-			Z_OBJCE_P(selected), NULL,
-			ZEND_STRL("stack"), NULL, 1, task, NULL);
+		pmmpthread_pool_stack_worker(selected, task);
+		if (EG(exception)) {
+			RETURN_THROWS();
+		}
 		ZVAL_LONG(return_value, worker);
 	} else {
 		zend_throw_exception_ex(NULL, 0,
