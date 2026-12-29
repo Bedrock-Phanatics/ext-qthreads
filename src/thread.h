@@ -77,6 +77,14 @@ static inline pmmpthread_zend_object_t* _pmmpthread_fetch_object(zend_object *ob
 /* {{{ fetches the pmmpthread_zend_object_t from a zend_object */
 #define PMMPTHREAD_FETCH_FROM(object) _pmmpthread_fetch_object(object) /* }}} */
 
+static zend_always_inline void pmmpthread_store_sync_local_properties(zend_object *object) {
+	pmmpthread_zend_object_t *threaded = PMMPTHREAD_FETCH_FROM(object);
+	if (EXPECTED(threaded->local_props_modcount == threaded->ts_obj->props.modcount)) {
+		return;
+	}
+	pmmpthread_store_sync_local_properties_slow(object);
+}
+
 /* {{{ fetches the pmmpthread_zend_object_t from $this */
 #define PMMPTHREAD_FETCH PMMPTHREAD_FETCH_FROM(Z_OBJ(EX(This))) /* }}} */
 

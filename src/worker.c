@@ -199,14 +199,17 @@ zend_long pmmpthread_worker_collect_tasks(pmmpthread_worker_data_t *worker_data,
 	zend_bool is_default_collector = (collect == pmmpthread_worker_collect_function && call != NULL && call->fcc.function_handler == PMMPTHREAD_G(worker_default_collector));
 
 	while (done->head) {
+		zend_object *task_obj = Z_OBJ(done->head->value);
 		if (is_default_collector) {
-			//if this queue holds the only reference on the creator thread, the task is about to be freed immediately
-			//while the worker still keeps its connection alive in done_tasks_cache
-			if (GC_REFCOUNT(Z_OBJ(done->head->value)) > 1) {
-				pmmpthread_store_full_sync_local_properties(Z_OBJ(done->head->value));
+			//if this queue holds the only reference on the creator thread and there is no destructor,
+			//we only need to sync if the task references nested ThreadSafe objects
+			if (GC_REFCOUNT(task_obj) == 1 && task_obj->ce->destructor == NULL) {
+				pmmpthread_store_sync_discarded(task_obj);
+			} else {
+				pmmpthread_store_full_sync_local_properties(task_obj);
 			}
 		} else {
-			pmmpthread_store_full_sync_local_properties(Z_OBJ(done->head->value));
+			pmmpthread_store_full_sync_local_properties(task_obj);
 			if (!collect(call, &done->head->value)) {
 				break;
 			}
@@ -232,7 +235,10 @@ zend_long pmmpthread_worker_collect_tasks(pmmpthread_worker_data_t *worker_data,
 		if (tasks_collected > 0) {
 			worker_data->tasks_collected += tasks_collected;
 			pmmpthread_monitor_state_store(worker_data->monitor, worker_data->monitor->state | PMMPTHREAD_MONITOR_COLLECT_GARBAGE);
-			pmmpthread_monitor_notify(worker_data->monitor);
+			PMMPTHREAD_HINT_STORE(&worker_data->pending, 1);
+			if (worker_data->sleeping) {
+				pmmpthread_monitor_notify(worker_data->monitor);
+			}
 		}
 
 		size = (worker_data->queue.size + worker_data->gc.size) + (worker_data->running != NULL ? 1 : 0);

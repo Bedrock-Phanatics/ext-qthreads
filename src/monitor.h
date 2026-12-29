@@ -21,6 +21,9 @@
 #ifdef HAVE_VALGRIND
 #	include <valgrind/drd.h>
 #endif
+#ifdef _MSC_VER
+#	include <intrin.h>
+#endif
 
 typedef uint32_t pmmpthread_monitor_state_t;
 

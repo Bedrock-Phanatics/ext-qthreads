@@ -64,7 +64,7 @@ static void pmmpthread_store_init_local_properties(zend_object* object) {
 	}
 } /* }}} */
 
-void pmmpthread_store_sync_local_properties(zend_object* object) { /* {{{ */
+void pmmpthread_store_sync_local_properties_slow(zend_object* object) { /* {{{ */
 	pmmpthread_zend_object_t *threaded = PMMPTHREAD_FETCH_FROM(object);
 	pmmpthread_object_t *ts_obj = threaded->ts_obj;
 	zend_ulong idx;
@@ -72,10 +72,6 @@ void pmmpthread_store_sync_local_properties(zend_object* object) { /* {{{ */
 	zval *val;
 	pmmpthread_storage *ts_val;
 	zend_bool remove;
-
-	if (threaded->local_props_modcount == ts_obj->props.modcount) {
-		return;
-	}
 
 	if (threaded->std.properties) {
 		ZEND_HASH_FOREACH_KEY_VAL(threaded->std.properties, idx, name, val) {
@@ -193,46 +189,52 @@ void pmmpthread_store_full_sync_local_properties(zend_object *object) {
 
 	pmmpthread_object_t* ts_obj = threaded->ts_obj;
 
-	zend_long idx;
-	zend_string* name;
-	zval* zstorage;
+	if (zend_hash_num_elements(&ts_obj->props.hash) > 0) {
+		zend_long idx;
+		zend_string* name;
+		zval* zstorage;
 
-	pmmpthread_store_init_local_properties(&threaded->std);
+		ZEND_HASH_FOREACH_KEY_VAL(&ts_obj->props.hash, idx, name, zstorage) {
+			zval* cached = NULL;
+			zval pzval;
 
-	ZEND_HASH_FOREACH_KEY_VAL(&ts_obj->props.hash, idx, name, zstorage) {
-		zval* cached;
-		zval pzval;
-
-		//we just synced local cache, so if something is already here, it doesn't need to be modified
-		if (!name) {
-			cached = zend_hash_index_find(threaded->std.properties, idx);
-		} else {
-			cached = zend_hash_find(threaded->std.properties, name);
-		}
-		if (cached && pmmpthread_store_valid_local_cache_item(cached)) {
-			if (pmmpthread_store_storage_is_pmmpthread_obj(zstorage)) {
-				pmmpthread_store_full_sync_local_properties(Z_OBJ_P(cached));
-			}
-			continue;
-		}
-		if (pmmpthread_store_storage_is_cacheable(zstorage)) {
-			pmmpthread_store_restore_zval(&pzval, zstorage);
-
-			if (pmmpthread_store_storage_is_pmmpthread_obj(zstorage)) {
-				pmmpthread_store_full_sync_local_properties(Z_OBJ(pzval));
-			}
-
-			if (!name) {
-				if (!zend_hash_index_update(threaded->std.properties, idx, &pzval)) {
-					zval_ptr_dtor(&pzval);
+			//we just synced local cache, so if something is already here, it doesn't need to be modified
+			if (threaded->std.properties != NULL) {
+				if (!name) {
+					cached = zend_hash_index_find(threaded->std.properties, idx);
+				} else {
+					cached = zend_hash_find(threaded->std.properties, name);
 				}
-			} else {
-				/* we can't use zend_hash_update() here - the string from store.props must not be returned to user code */
-				if (!zend_hash_str_update(threaded->std.properties, ZSTR_VAL(name), ZSTR_LEN(name), &pzval))
-					zval_ptr_dtor(&pzval);
+				if (cached && pmmpthread_store_valid_local_cache_item(cached)) {
+					if (pmmpthread_store_storage_is_pmmpthread_obj(zstorage)) {
+						pmmpthread_store_full_sync_local_properties(Z_OBJ_P(cached));
+					}
+					continue;
+				}
 			}
-		}
-	} ZEND_HASH_FOREACH_END();
+			if (pmmpthread_store_storage_is_cacheable(zstorage)) {
+				pmmpthread_store_restore_zval(&pzval, zstorage);
+
+				if (pmmpthread_store_storage_is_pmmpthread_obj(zstorage)) {
+					pmmpthread_store_full_sync_local_properties(Z_OBJ(pzval));
+				}
+
+				if (threaded->std.properties == NULL) {
+					pmmpthread_store_init_local_properties(&threaded->std);
+				}
+
+				if (!name) {
+					if (!zend_hash_index_update(threaded->std.properties, idx, &pzval)) {
+						zval_ptr_dtor(&pzval);
+					}
+				} else {
+					/* we can't use zend_hash_update() here - the string from store.props must not be returned to user code */
+					if (!zend_hash_str_update(threaded->std.properties, ZSTR_VAL(name), ZSTR_LEN(name), &pzval))
+						zval_ptr_dtor(&pzval);
+				}
+			}
+		} ZEND_HASH_FOREACH_END();
+	}
 
 	pmmpthread_monitor_unlock(&threaded->ts_obj->monitor);
 
@@ -241,6 +243,38 @@ void pmmpthread_store_full_sync_local_properties(zend_object *object) {
 	}
 
 	GC_UNPROTECT_RECURSION(&threaded->std);
+} /* }}} */
+
+/* {{{ For a last-ref object about to be freed (e.g. default-collected Worker task with no destructor),
+	skip allocating std.properties and copying strings/closures unless nested ThreadSafe objects exist */
+void pmmpthread_store_sync_discarded(zend_object *object) {
+	pmmpthread_zend_object_t *threaded = PMMPTHREAD_FETCH_FROM(object);
+
+	if (PMMPTHREAD_IS_QUEUE(threaded)) {
+		return;
+	}
+	if (threaded->worker_data != NULL) {
+		pmmpthread_store_full_sync_local_properties(object);
+		return;
+	}
+	if (!pmmpthread_monitor_lock(&threaded->ts_obj->monitor)) {
+		return;
+	}
+	zend_bool has_ts_obj = 0;
+	if (zend_hash_num_elements(&threaded->ts_obj->props.hash) > 0) {
+		zval *zstorage;
+		ZEND_HASH_FOREACH_VAL(&threaded->ts_obj->props.hash, zstorage) {
+			if (pmmpthread_store_storage_is_pmmpthread_obj(zstorage)) {
+				has_ts_obj = 1;
+				break;
+			}
+		} ZEND_HASH_FOREACH_END();
+	}
+	pmmpthread_monitor_unlock(&threaded->ts_obj->monitor);
+
+	if (has_ts_obj) {
+		pmmpthread_store_full_sync_local_properties(object);
+	}
 } /* }}} */
 
 /* {{{ */
@@ -273,18 +307,6 @@ static inline zend_bool pmmpthread_store_coerce(zval *key, zval *member) {
 			return 1;
 	}
 }
-
-/* {{{ */
-static inline zend_bool pmmpthread_store_member_is_cacheable(zend_object *object, zval *key) {
-	pmmpthread_zend_object_t *threaded = PMMPTHREAD_FETCH_FROM(object);
-	zval *zstorage;
-
-	if (Z_TYPE_P(key) == IS_LONG) {
-		zstorage = zend_hash_index_find(&threaded->ts_obj->props.hash, Z_LVAL_P(key));
-	} else zstorage = zend_hash_find(&threaded->ts_obj->props.hash, Z_STR_P(key));
-
-	return pmmpthread_store_storage_is_cacheable(zstorage);
-} /* }}} */
 
 /* {{{ */
 static int pmmpthread_store_delete_ex(zend_object *object, zval *member) {
@@ -452,29 +474,6 @@ static inline void pmmpthread_store_update_local_property(zend_object* object, z
 	}
 }
 
-static inline zend_bool pmmpthread_store_update_shared_property(pmmpthread_object_t* ts_obj, zval* key, zval* zstorage) {
-	zend_bool result = FAILURE;
-	if (Z_TYPE_P(key) == IS_LONG) {
-		if (zend_hash_index_update(&ts_obj->props.hash, Z_LVAL_P(key), zstorage))
-			result = SUCCESS;
-	} else {
-		zend_string* str_key = Z_STR_P(key);
-		if (GC_FLAGS(str_key) & IS_STR_PERMANENT) {
-			//only permanent strings can be used directly
-			if (zend_hash_update(&ts_obj->props.hash, str_key, zstorage)) {
-				result = SUCCESS;
-			}
-		} else {
-			//refcounted or request-local interned string - this must be hard-copied, regardless of where it came from
-			if (zend_hash_str_update(&ts_obj->props.hash, ZSTR_VAL(str_key), ZSTR_LEN(str_key), zstorage)) {
-				result = SUCCESS;
-			}
-		}
-	}
-
-	return result;
-}
-
 static inline zend_bool pmmpthread_store_add_new_shared_property(pmmpthread_object_t* ts_obj, zval* key, zval* zstorage) {
 	if (Z_TYPE_P(key) == IS_LONG) {
 		return zend_hash_index_add_new(&ts_obj->props.hash, Z_LVAL_P(key), zstorage) != NULL ? SUCCESS : FAILURE;
@@ -535,7 +534,7 @@ static int pmmpthread_store_read_ex(zend_object *object, zval *member, int type,
 
 	if (result != SUCCESS) {
 		ZVAL_UNDEF(read);
-	} else {
+	} else if (pmmpthread_store_retain_in_local_cache(read)) {
 		pmmpthread_store_update_local_property(&threaded->std, member, read);
 	}
 
@@ -613,9 +612,9 @@ static int pmmpthread_store_write_ex(zend_object *object, zval *key, zval *write
 		return FAILURE;
 	}
 
-	if (pmmpthread_monitor_lock(&ts_obj->monitor)) {
-		zend_bool was_cacheable = 0;
+	zend_bool was_cacheable = 0;
 
+	if (pmmpthread_monitor_lock(&ts_obj->monitor)) {
 		if (!key) {
 			zend_ulong next = zend_hash_next_free_element(&ts_obj->props.hash);
 			if (next == ZEND_LONG_MIN) next = 0;
@@ -694,8 +693,15 @@ static int pmmpthread_store_write_ex(zend_object *object, zval *key, zval *write
 		if (!deferred_string) {
 			pmmpthread_store_storage_dtor(&zstorage);
 		}
-	} else {
+	} else if (pmmpthread_store_retain_in_local_cache(write)) {
 		pmmpthread_store_update_local_property(&threaded->std, &member, write);
+	} else if (was_cacheable && threaded->std.properties != NULL) {
+		//overwriting a cached entry with a non-cacheable value (scalar or permanent string) must evict the stale cache
+		if (Z_TYPE(member) == IS_LONG) {
+			zend_hash_index_del(threaded->std.properties, Z_LVAL(member));
+		} else {
+			zend_hash_del(threaded->std.properties, Z_STR(member));
+		}
 	}
 
 	if (coerced_key) {
@@ -714,6 +720,13 @@ int pmmpthread_store_write(zend_object *object, zval *key, zval *write, zend_boo
 
 int pmmpthread_store_write_prop(zend_object *object, zend_string *key, zval *write) {
 	zval member;
+	//defined property names are a bounded set, so interning them permanently avoids malloc/free per new object when opcache is off
+	if (!(GC_FLAGS(key) & IS_STR_PERMANENT)) {
+		zend_string *perm = pmmpthread_globals_add_interned_string(key);
+		if (perm != NULL) {
+			key = perm;
+		}
+	}
 	ZVAL_STR(&member, key);
 	return pmmpthread_store_write_ex(object, &member, write, PMMPTHREAD_STORE_NO_COERCE_ARRAY, 0);
 }
@@ -1556,6 +1569,10 @@ int pmmpthread_store_merge(zend_object *destination, zval *from, zend_bool overw
 				pmmpthread_zend_object_t *dest_threaded = PMMPTHREAD_FETCH_FROM(destination);
 				pmmpthread_object_t* threaded[2] = {dest_threaded->ts_obj, PMMPTHREAD_FETCH_TS_FROM(Z_OBJ_P(from))};
 
+				if (threaded[0] == threaded[1]) {
+					return SUCCESS;
+				}
+
 				if (pmmpthread_store_lock_pair(threaded[0], threaded[1])) {
 					zval *storage;
 					HashTable *tables[2] = {&threaded[0]->props.hash, &threaded[1]->props.hash};
@@ -1705,7 +1722,7 @@ void pmmpthread_store_queue_keepalive_dtor(zval *zv) {
 	efree(keepalive);
 }
 
-static void pmmpthread_queue_keepalive_add(pmmpthread_object_t *ts_obj, zend_ulong seq, zval *value) {
+static pmmpthread_queue_keepalive_t* pmmpthread_queue_keepalive_reserve(pmmpthread_object_t *ts_obj) {
 	HashTable *table = &PMMPTHREAD_ZG(queue_keepalive);
 	pmmpthread_queue_keepalive_t *keepalive;
 
@@ -1727,11 +1744,7 @@ static void pmmpthread_queue_keepalive_add(pmmpthread_object_t *ts_obj, zend_ulo
 		keepalive->head = 0;
 		keepalive->size = size;
 	}
-
-	pmmpthread_queue_keepalive_item_t *item = &keepalive->items[(keepalive->head + keepalive->count) % keepalive->size];
-	item->seq = seq;
-	ZVAL_COPY(&item->value, value);
-	keepalive->count++;
+	return keepalive;
 }
 
 static void pmmpthread_queue_keepalive_prune(pmmpthread_object_t *ts_obj, zend_ulong head) {
@@ -1855,8 +1868,9 @@ zend_result pmmpthread_store_queue_push(zend_object *object, zval *value) {
 		return FAILURE;
 	}
 
-	//a consumer may free the storage as soon as it's queued
+	//a consumer may free the storage as soon as it's queued; reserve keepalive space before publishing so OOM cannot leave an untracked entry
 	needs_owner = pmmpthread_store_storage_needs_owner(&zstorage);
+	pmmpthread_queue_keepalive_t *keepalive = needs_owner ? pmmpthread_queue_keepalive_reserve(&queue->base) : NULL;
 
 	pthread_mutex_lock(&queue->mutex);
 	if (queue->closed) {
@@ -1895,12 +1909,19 @@ zend_result pmmpthread_store_queue_push(zend_object *object, zval *value) {
 	queue->available++;
 	prune_head = queue->prune_head;
 	if (queue->waiters > 0) {
-		pthread_cond_signal(&queue->cond);
+		if (UNEXPECTED(queue->persist_waiters > 0)) {
+			pthread_cond_broadcast(&queue->cond);
+		} else {
+			pthread_cond_signal(&queue->cond);
+		}
 	}
 	pthread_mutex_unlock(&queue->mutex);
 
-	if (needs_owner) {
-		pmmpthread_queue_keepalive_add(&queue->base, seq, value);
+	if (keepalive != NULL) {
+		pmmpthread_queue_keepalive_item_t *item = &keepalive->items[(keepalive->head + keepalive->count) % keepalive->size];
+		item->seq = seq;
+		ZVAL_COPY(&item->value, value);
+		keepalive->count++;
 	}
 	pmmpthread_queue_keepalive_prune(&queue->base, prune_head);
 	zval_ptr_dtor(&coerced);

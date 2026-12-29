@@ -38,8 +38,9 @@ typedef struct _pmmpthread_store_t {
 
 void pmmpthread_store_init(pmmpthread_store_t* store);
 void pmmpthread_store_destroy(pmmpthread_store_t* store);
-void pmmpthread_store_sync_local_properties(zend_object* object);
+void pmmpthread_store_sync_local_properties_slow(zend_object* object);
 void pmmpthread_store_full_sync_local_properties(zend_object *object);
+void pmmpthread_store_sync_discarded(zend_object *object);
 int pmmpthread_store_merge(zend_object *destination, zval *from, zend_bool overwrite, zend_bool coerce_array_to_threaded);
 int pmmpthread_store_from_array(zend_object *destination, zval *from);
 int pmmpthread_store_delete(zend_object *object, zval *key);

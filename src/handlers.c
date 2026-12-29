@@ -298,19 +298,23 @@ zval* pmmpthread_write_property(PMMPTHREAD_WRITE_PROPERTY_PASSTHRU_D) {
 				}
 			}
 			if (write_store && ZEND_TYPE_IS_SET(info->type)) { //if hooked, the setter will do the type verification, so we can skip this
-				zend_execute_data* execute_data = EG(current_execute_data);
-				bool strict = execute_data
-					&& execute_data->func
-					&& ZEND_CALL_USES_STRICT_TYPES(execute_data);
+				if (EXPECTED(Z_TYPE_P(value) <= IS_STRING && (ZEND_TYPE_PURE_MASK(info->type) & (1u << Z_TYPE_P(value))))) {
+					//exact primitive type match: never fails and never coerces
+				} else {
+					zend_execute_data* execute_data = EG(current_execute_data);
+					bool strict = execute_data
+						&& execute_data->func
+						&& ZEND_CALL_USES_STRICT_TYPES(execute_data);
 
-				//zend_verify_property_type() may modify the value in weak mode (or widen int->float in strict mode);
-				//value may live in opcache protected memory so copy when coercion is possible
-				if (!strict || Z_TYPE_P(value) == IS_LONG) {
-					ZVAL_COPY(&coerced_value, value);
-					write_val = &coerced_value;
-				}
-				if (!zend_verify_property_type(info, write_val, strict)) {
-					write_store = false;
+					//zend_verify_property_type() may modify the value in weak mode (or widen int->float in strict mode);
+					//value may live in opcache protected memory so copy when coercion is possible
+					if (!strict || Z_TYPE_P(value) == IS_LONG || Z_TYPE_P(value) == IS_REFERENCE) {
+						ZVAL_COPY(&coerced_value, value);
+						write_val = &coerced_value;
+					}
+					if (!zend_verify_property_type(info, write_val, strict)) {
+						write_store = false;
+					}
 				}
 			}
 		}

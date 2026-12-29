@@ -79,7 +79,9 @@ ThreadSafe_method(synchronized)
 		Z_PARAM_VARIADIC('+', argv, argc)
 	ZEND_PARSE_PARAMETERS_END();
 
-	zend_fcall_info_argp(&call.fci, argc, argv);
+	if (argc > 0) {
+		zend_fcall_info_argp(&call.fci, argc, argv);
+	}
 
 	call.fci.retval = return_value;
 
@@ -100,7 +102,9 @@ ThreadSafe_method(synchronized)
 		pmmpthread_monitor_unlock(&threaded->monitor);
 	}
 
-	zend_fcall_info_args_clear(&call.fci, 1);
+	if (argc > 0) {
+		zend_fcall_info_args_clear(&call.fci, 1);
+	}
 } /* }}} */
 
 /* {{{ proto Iterator ThreadSafe::getIterator() */
