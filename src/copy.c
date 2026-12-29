@@ -626,7 +626,7 @@ static inline zend_function* pmmpthread_copy_user_function(const pmmpthread_iden
 		op_array->doc_comment = pmmpthread_copy_string(op_array->doc_comment);
 	}
 
-	if (!(filename_copy = zend_hash_find_ptr(&PMMPTHREAD_ZG(filenames), op_array->filename))) {
+	if (!(filename_copy = zend_hash_str_find_ptr(&PMMPTHREAD_ZG(filenames), ZSTR_VAL(op_array->filename), ZSTR_LEN(op_array->filename)))) {
 		filename_copy = pmmpthread_copy_string(op_array->filename);
 		zend_hash_add_ptr(&PMMPTHREAD_ZG(filenames), filename_copy, filename_copy);
 		zend_string_release(filename_copy);

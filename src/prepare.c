@@ -617,7 +617,7 @@ static zend_class_entry* pmmpthread_copy_entry(const pmmpthread_ident_t* source,
 
 	if (prepared->info.user.filename) {
 		zend_string *filename_copy;
-		if (!(filename_copy = zend_hash_find_ptr(&PMMPTHREAD_ZG(filenames), candidate->info.user.filename))) {
+		if (!(filename_copy = zend_hash_str_find_ptr(&PMMPTHREAD_ZG(filenames), ZSTR_VAL(candidate->info.user.filename), ZSTR_LEN(candidate->info.user.filename)))) {
 			filename_copy = pmmpthread_copy_string(candidate->info.user.filename);
 			zend_hash_add_ptr(&PMMPTHREAD_ZG(filenames), filename_copy, filename_copy);
 			zend_string_release(filename_copy);
@@ -849,12 +849,18 @@ static void pmmpthread_isolate_new_classes(void) {
 
 static zend_op_array* pmmpthread_compile_file(zend_file_handle *file_handle, int type) {
 	zend_op_array* op_array = pmmpthread_original_compile_file(file_handle, type);
+	if (op_array != NULL && op_array->filename != NULL && !ZSTR_IS_INTERNED(op_array->filename)) {
+		zend_string_hash_val(op_array->filename);
+	}
 	pmmpthread_isolate_new_classes();
 	return op_array;
 }
 
 static zend_op_array* pmmpthread_compile_string(zend_string *source_string, const char *filename, zend_compile_position position) {
 	zend_op_array* op_array = pmmpthread_original_compile_string(source_string, filename, position);
+	if (op_array != NULL && op_array->filename != NULL && !ZSTR_IS_INTERNED(op_array->filename)) {
+		zend_string_hash_val(op_array->filename);
+	}
 	pmmpthread_isolate_new_classes();
 	return op_array;
 }
